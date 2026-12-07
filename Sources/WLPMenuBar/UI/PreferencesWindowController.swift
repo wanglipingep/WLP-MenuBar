@@ -1,0 +1,1033 @@
+import Cocoa
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum PreferencesTab: String, CaseIterable, Identifiable {
+    case general = "通用设置"
+    case layout = "菜单栏布局"
+    case permissions = "权限设置"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .general: return "gearshape.fill"
+        case .layout: return "menubar.rectangle"
+        case .permissions: return "checkmark.shield.fill"
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .general: return Color(red: 0.14, green: 0.56, blue: 0.96)
+        case .layout: return Color(red: 0.98, green: 0.54, blue: 0.14)
+        case .permissions: return Color(red: 0.18, green: 0.74, blue: 0.42)
+        }
+    }
+}
+
+final class PreferencesWindowController: NSObject, NSWindowDelegate {
+    static let shared = PreferencesWindowController()
+
+    private var window: NSWindow?
+    private let viewState = PreferencesViewState()
+
+    private override init() {
+        super.init()
+    }
+
+    func show(tab: PreferencesTab = .general) {
+        viewState.selectedTab = tab
+
+        if window == nil {
+            let rootView = PreferencesRootView(
+                state: viewState,
+                settings: AppSettings.shared,
+                scanner: MenuBarScanner.shared,
+                allowedProvider: AllowedMenuBarAppsProvider.shared,
+                permissions: PermissionManager.shared
+            )
+            let hosting = NSHostingController(rootView: rootView)
+            let win = NSWindow(contentViewController: hosting)
+            win.title = "WLP MenuBar 设置"
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            win.setContentSize(NSSize(width: 780, height: 560))
+            win.minSize = NSSize(width: 740, height: 520)
+            win.center()
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            self.window = win
+        }
+
+        // Refresh data whenever opening preferences
+        PermissionManager.shared.refresh()
+        let items = MenuBarScanner.shared.scan()
+        MenuBarCapturer.shared.captureItems(items) {}
+
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+final class PreferencesViewState: ObservableObject {
+    @Published var selectedTab: PreferencesTab = .general
+    @Published var isBusyMoving: Bool = false
+}
+
+// MARK: - Root Preferences View
+
+struct PreferencesRootView: View {
+    @ObservedObject var state: PreferencesViewState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var scanner: MenuBarScanner
+    @ObservedObject var allowedProvider: AllowedMenuBarAppsProvider
+    @ObservedObject var permissions: PermissionManager
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+                .frame(width: 204)
+                .background(VisualEffectGlassBackground(material: .sidebar, blendingMode: .behindWindow))
+
+            Divider()
+
+            ZStack {
+                Color(nsColor: .windowBackgroundColor).ignoresSafeArea()
+                switch state.selectedTab {
+                case .general:
+                    GeneralSettingsPane(settings: settings)
+                case .layout:
+                    MenuBarLayoutPane(
+                        state: state,
+                        settings: settings,
+                        scanner: scanner,
+                        allowedProvider: allowedProvider,
+                        permissions: permissions
+                    )
+                case .permissions:
+                    PermissionsPane(permissions: permissions)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minWidth: 740, minHeight: 520)
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            Spacer().frame(height: 36)
+
+            // Original WLP MenuBar App Icon (loaded directly from AppIcon.icns)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 72, height: 72)
+                .shadow(color: Color.purple.opacity(0.22), radius: 8, y: 4)
+
+            Text("WLP MenuBar")
+                .font(.system(size: 15, weight: .semibold))
+                .padding(.top, 10)
+
+            Text("版本 1.0.0 · 聚合模式")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+                .padding(.bottom, 20)
+
+            VStack(spacing: 6) {
+                ForEach(PreferencesTab.allCases) { tab in
+                    SidebarTabButton(
+                        tab: tab,
+                        isSelected: state.selectedTab == tab,
+                        showWarningDot: tab == .permissions && (!permissions.hasAccessibility || !permissions.hasScreenRecording)
+                    ) {
+                        state.selectedTab = tab
+                        if tab == .layout {
+                            let items = MenuBarScanner.shared.scan()
+                            MenuBarCapturer.shared.captureItems(items) {}
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+
+            Spacer()
+
+            Button {
+                AggregatePanelController.shared.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles.rectangle.stack")
+                    Text("预览聚合菜单栏")
+                }
+                .font(.system(size: 12, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 18)
+        }
+    }
+}
+
+private struct SidebarTabButton: View {
+    let tab: PreferencesTab
+    let isSelected: Bool
+    let showWarningDot: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isSelected ? Color.white.opacity(0.22) : tab.badgeColor)
+                        .frame(width: 24, height: 24)
+                    Image(systemName: tab.icon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+
+                Text(tab.rawValue)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundColor(isSelected ? .white : .primary)
+
+                Spacer()
+
+                if showWarningDot {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 7, height: 7)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.purple : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - General Settings Pane (matches iBar 3.0.0 Aggregation Mode screenshot)
+
+struct GeneralSettingsPane: View {
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                // Section 1: 通用设置
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionHeaderRow(
+                        icon: "paperplane.fill",
+                        color: Color(red: 0.96, green: 0.30, blue: 0.42),
+                        title: "通用设置"
+                    )
+
+                    SettingsCard {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 16) {
+                            GridRow {
+                                Text("")
+                                    .gridColumnAlignment(.trailing)
+                                Toggle("开机自启动", isOn: $settings.launchAtLogin)
+                                    .toggleStyle(.checkbox)
+                            }
+
+                            GridRow {
+                                Text("运行模式:")
+                                    .foregroundStyle(.primary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.purple)
+                                        Text("聚合模式")
+                                            .fontWeight(.medium)
+                                    }
+                                    Text("*右键点击 WLP 图标会显示菜单，按住 ⌘ 将图标拖至 WLP 左侧即可聚合隐藏")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            GridRow {
+                                Text("菜单栏图标间隙:")
+                                    .foregroundStyle(.primary)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 12) {
+                                        Picker("", selection: $settings.spacingPreset) {
+                                            ForEach(MenuBarSpacingPreset.allCases) { preset in
+                                                Text(preset.title).tag(preset)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .frame(width: 140)
+
+                                        // Live visual spacing preview
+                                        HStack(spacing: settings.spacingPreset.previewGapWidth) {
+                                            Image(systemName: "wifi")
+                                            Image(systemName: "battery.100")
+                                            Image(systemName: "menubar.rectangle")
+                                        }
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.primary.opacity(0.07))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .animation(.easeInOut(duration: 0.2), value: settings.spacingPreset)
+                                    }
+                                    Text("*切换间隙后会自动刷新系统控制中心，顶部菜单栏图标间隙将立即更新")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Section 2: 聚合模式专用功能
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionHeaderRow(
+                        icon: "square.grid.2x2.fill",
+                        color: Color(red: 0.20, green: 0.68, blue: 0.96),
+                        title: "聚合模式专用功能"
+                    )
+
+                    SettingsCard {
+                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 18) {
+                            GridRow {
+                                Text("显示 WLP 菜单栏方式:")
+                                    .gridColumnAlignment(.trailing)
+                                VStack(alignment: .leading, spacing: 9) {
+                                    ForEach(PanelTriggerMode.allCases) { mode in
+                                        RadioOptionRow(
+                                            title: mode.title,
+                                            isSelected: settings.triggerMode == mode
+                                        ) {
+                                            settings.triggerMode = mode
+                                        }
+                                    }
+                                }
+                            }
+
+                            GridRow {
+                                Text("自动隐藏延迟时间:")
+                                    .gridColumnAlignment(.trailing)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 12) {
+                                        Slider(value: $settings.autoHideDelay, in: 3...60, step: 1)
+                                            .tint(.purple)
+                                            .frame(width: 210)
+                                        Text("\(Int(settings.autoHideDelay)) s")
+                                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                            .monospacedDigit()
+                                            .frame(width: 42, alignment: .leading)
+                                    }
+                                    Text("*延迟设定时间后会自动隐藏菜单栏上的图标")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            GridRow {
+                                Text("WLP 菜单栏图标:")
+                                    .gridColumnAlignment(.trailing)
+                                HStack(spacing: 10) {
+                                    Picker("", selection: $settings.iconStyle) {
+                                        ForEach(MenuBarIconStyle.allCases) { style in
+                                            Label(style.title, systemImage: style.symbolName)
+                                                .tag(style)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 190)
+                                    .onChange(of: settings.iconStyle) { newVal in
+                                        if newVal == .custom && settings.customIconData == nil {
+                                            chooseCustomIcon()
+                                        }
+                                    }
+
+                                    if settings.iconStyle == .custom {
+                                        Button("选择图片...") {
+                                            chooseCustomIcon()
+                                        }
+                                    }
+                                }
+                            }
+
+                            GridRow {
+                                Text("聚合栏背景色:")
+                                    .gridColumnAlignment(.trailing)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 10) {
+                                        Picker("", selection: $settings.panelBackgroundStyle) {
+                                            ForEach(PanelBackgroundStyle.allCases) { style in
+                                                Text(style.title).tag(style)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .frame(width: 210)
+
+                                        // Live mini swatch preview of current panel background
+                                        panelBackgroundPreviewPill
+                                    }
+
+                                    if settings.panelBackgroundStyle == .customColor {
+                                        HStack(spacing: 14) {
+                                            ColorPicker("颜色", selection: Binding(
+                                                get: { settings.customPanelColor.swiftUIColor },
+                                                set: { newColor in
+                                                    if let nsColor = NSColor(newColor).usingColorSpace(.sRGB) {
+                                                        settings.customPanelColor = CodableRGBA(nsColor: nsColor)
+                                                    }
+                                                }
+                                            ), supportsOpacity: false)
+                                            .labelsHidden()
+
+                                            Text("不透明度:")
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.secondary)
+                                            Slider(value: $settings.customPanelOpacity, in: 0.35...1.0, step: 0.05)
+                                                .tint(.purple)
+                                                .frame(width: 120)
+                                            Text("\(Int(round(settings.customPanelOpacity * 100)))%")
+                                                .font(.system(size: 11.5, design: .rounded))
+                                                .monospacedDigit()
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+
+                                    Text("*「自动跟随系统菜单栏」会实时采样顶部菜单栏底色，确保白色/深色图标都清晰可见")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(24)
+        }
+    }
+
+    private var panelBackgroundPreviewPill: some View {
+        let previewColor: Color
+        let isDark: Bool
+        switch settings.panelBackgroundStyle {
+        case .autoMenuBar:
+            let c = settings.sampledMenuBarColor
+            previewColor = Color(.sRGB, red: c.red, green: c.green, blue: c.blue, opacity: 0.90)
+            isDark = c.isDark
+        case .darkFrosted:
+            previewColor = Color(.sRGB, red: 0.11, green: 0.13, blue: 0.18, opacity: 0.90)
+            isDark = true
+        case .lightFrosted:
+            previewColor = Color(.sRGB, red: 0.95, green: 0.96, blue: 0.98, opacity: 0.92)
+            isDark = false
+        case .customColor:
+            let c = settings.customPanelColor
+            previewColor = Color(.sRGB, red: c.red, green: c.green, blue: c.blue, opacity: settings.customPanelOpacity)
+            isDark = c.isDark
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+            Image(systemName: "pin")
+            Image(systemName: "gearshape")
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundColor(isDark ? .white : .black.opacity(0.78))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(previewColor)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.15), lineWidth: 0.8)
+        )
+    }
+
+    private func chooseCustomIcon() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .tiff, .icns]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.message = "请选择作为 WLP MenuBar 状态栏图标的图片"
+        if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
+            settings.customIconData = data
+            settings.iconStyle = .custom
+        } else if settings.customIconData == nil {
+            settings.iconStyle = .dockBar
+        }
+    }
+}
+
+// MARK: - Menu Bar Layout Pane (Unified List: Running First, Clear 3-State Control)
+
+struct MenuBarLayoutPane: View {
+    @ObservedObject var state: PreferencesViewState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var scanner: MenuBarScanner
+    @ObservedObject var allowedProvider: AllowedMenuBarAppsProvider
+    @ObservedObject var permissions: PermissionManager
+
+    @State private var searchText: String = ""
+
+    private struct UnifiedRowEntry: Identifiable {
+        let id: String
+        let primaryBundleID: String
+        let displayName: String
+        let icon: NSImage
+        let isRunning: Bool
+        let isSystemItem: Bool
+        let appURL: URL?
+        let liveItem: MenuBarItemInfo?
+    }
+
+    private var unifiedEntries: [UnifiedRowEntry] {
+        var rows: [UnifiedRowEntry] = []
+        var matchedWIDs = Set<CGWindowID>()
+
+        // 1. All apps from macOS "允许在菜单栏显示"
+        for app in allowedProvider.allowedApps {
+            let live = scanner.allItems.first { item in
+                app.allBundleIDs.contains(item.bundleIdentifier)
+            }
+            if let live { matchedWIDs.insert(live.windowID) }
+            rows.append(UnifiedRowEntry(
+                id: app.primaryBundleID,
+                primaryBundleID: app.primaryBundleID,
+                displayName: app.displayName,
+                icon: app.appIcon,
+                isRunning: app.isRunning || live != nil,
+                isSystemItem: false,
+                appURL: app.appURL,
+                liveItem: live
+            ))
+        }
+
+        // 2. Optionally include macOS built-in system menu bar items (Wi-Fi, 电池, 蓝牙, 天气, 输入法...)
+        if settings.showSystemItemsInLayout {
+            for item in scanner.allItems where !matchedWIDs.contains(item.windowID) {
+                guard !item.ownerName.hasPrefix("系统/第三方菜单栏项") else { continue }
+                rows.append(UnifiedRowEntry(
+                    id: "live-\(item.windowID)",
+                    primaryBundleID: item.bundleIdentifier,
+                    displayName: item.displayName,
+                    icon: item.capturedImage ?? item.appIcon ?? NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: nil)!,
+                    isRunning: true,
+                    isSystemItem: true,
+                    appURL: nil,
+                    liveItem: item
+                ))
+            }
+        }
+
+        // Filter by search text
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            rows = rows.filter {
+                $0.displayName.lowercased().contains(q) ||
+                $0.primaryBundleID.lowercased().contains(q)
+            }
+        }
+
+        // Sort: Running apps FIRST (with currently matched live icons at top), then localized name
+        rows.sort { a, b in
+            if a.isRunning != b.isRunning {
+                return a.isRunning && !b.isRunning
+            }
+            if a.isSystemItem != b.isSystemItem {
+                return !a.isSystemItem && b.isSystemItem
+            }
+            return a.displayName.localizedStandardCompare(b.displayName) == .orderedAscending
+        }
+        return rows
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                SectionHeaderRow(
+                    icon: "menubar.rectangle",
+                    color: Color(red: 0.98, green: 0.54, blue: 0.14),
+                    title: "菜单栏布局"
+                )
+                Spacer()
+
+                Button {
+                    MenuBarHider.shared.toggleTemporaryReveal()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        let items = MenuBarScanner.shared.scan()
+                        MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                    }
+                } label: {
+                    Label(MenuBarHider.shared.isTemporarilyRevealed ? "收起隐藏图标" : "临时展开", systemImage: "eye")
+                }
+
+                Button {
+                    MenuBarCapturer.shared.clearCache()
+                    let items = MenuBarScanner.shared.scan()
+                    MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                } label: {
+                    Label("刷新图标", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 22)
+
+            // Clear 3-mode legend
+            HStack(spacing: 14) {
+                LegendItem(color: .green, title: "显示", desc: "保留在顶部菜单栏")
+                LegendItem(color: .purple, title: "聚合", desc: "收入悬浮聚合栏")
+                LegendItem(color: .gray, title: "彻底隐藏", desc: "顶部与聚合栏都不显示")
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.8))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 24)
+
+            HStack(spacing: 12) {
+                Text("共 \(unifiedEntries.count) 个程序（运行中已排在最前）")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Toggle("包含系统内置项", isOn: $settings.showSystemItemsInLayout)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11))
+                    TextField("搜索程序...", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                )
+                .frame(width: 155)
+            }
+            .padding(.horizontal, 24)
+
+            List(unifiedEntries) { entry in
+                UnifiedAppLayoutRow(
+                    primaryBundleID: entry.primaryBundleID,
+                    displayName: entry.displayName,
+                    icon: entry.icon,
+                    isRunning: entry.isRunning,
+                    liveItem: entry.liveItem,
+                    state: state,
+                    settings: settings
+                )
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 24)
+            .padding(.bottom, 20)
+        }
+    }
+}
+
+private struct LegendItem: View {
+    let color: Color
+    let title: String
+    let desc: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+            Text(desc)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct UnifiedAppLayoutRow: View {
+    let primaryBundleID: String
+    let displayName: String
+    let icon: NSImage
+    let isRunning: Bool
+    let liveItem: MenuBarItemInfo?
+    @ObservedObject var state: PreferencesViewState
+    @ObservedObject var settings: AppSettings
+
+    private var currentMode: MenuBarItemVisibility {
+        let isForever = settings.foreverHiddenIDs.contains(primaryBundleID)
+            || (liveItem.map { settings.foreverHiddenIDs.contains($0.stableIdentifier) } ?? false)
+        if isForever { return .foreverHidden }
+        if let item = liveItem {
+            return item.isAggregatedHidden ? .aggregated : .alwaysVisible
+        }
+        // For apps not currently showing a live menu bar icon, show the user's persisted preference!
+        return settings.savedLayoutMode(for: primaryBundleID) ?? .alwaysVisible
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: icon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 26, height: 26)
+                .opacity(isRunning ? 1.0 : 0.65)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .medium))
+
+                    if isRunning {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text("运行中")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.green)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.green.opacity(0.12))
+                        .clipShape(Capsule())
+
+                        if liveItem == nil {
+                            Text("无菜单栏图标")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.12))
+                                .clipShape(Capsule())
+                                .help("进程正在运行，但当前未在系统菜单栏注册图标（如在应用设置中关闭了菜单栏图标，或后台 Helper 进程需重启）")
+                        }
+                    }
+                }
+
+                Text(primaryBundleID)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Picker("", selection: Binding(
+                get: { currentMode },
+                set: { newMode in applyMode(newMode) }
+            )) {
+                Text("显示").tag(MenuBarItemVisibility.alwaysVisible)
+                Text("聚合").tag(MenuBarItemVisibility.aggregated)
+                Text("彻底隐藏").tag(MenuBarItemVisibility.foreverHidden)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 196)
+            .disabled(state.isBusyMoving)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func applyMode(_ mode: MenuBarItemVisibility) {
+        // Persist immediately for BOTH running and non-running apps
+        settings.setLayoutMode(mode, for: primaryBundleID, stableIdentifier: liveItem?.stableIdentifier)
+
+        guard let item = liveItem else {
+            return
+        }
+
+        switch mode {
+        case .alwaysVisible:
+            if item.isAggregatedHidden {
+                state.isBusyMoving = true
+                MenuBarClicker.shared.moveItem(item, toVisible: true) {
+                    state.isBusyMoving = false
+                }
+            } else {
+                _ = MenuBarScanner.shared.scan()
+            }
+
+        case .aggregated:
+            if !item.isAggregatedHidden {
+                state.isBusyMoving = true
+                MenuBarClicker.shared.moveItem(item, toVisible: false) {
+                    state.isBusyMoving = false
+                }
+            } else {
+                _ = MenuBarScanner.shared.scan()
+            }
+
+        case .foreverHidden:
+            if !item.isAggregatedHidden {
+                state.isBusyMoving = true
+                MenuBarClicker.shared.moveItem(item, toVisible: false) {
+                    state.isBusyMoving = false
+                }
+            } else {
+                _ = MenuBarScanner.shared.scan()
+            }
+        }
+    }
+}
+
+private struct LayoutItemRow: View {
+    let item: MenuBarItemInfo
+    @ObservedObject var state: PreferencesViewState
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+                    .frame(width: 34, height: 26)
+
+                if let img = item.capturedImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 28, maxHeight: 20)
+                } else if let icon = item.appIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 18, height: 18)
+                } else {
+                    Image(systemName: "app.dashed")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.displayName)
+                    .font(.system(size: 13, weight: .medium))
+                Text(item.bundleIdentifier.isEmpty ? "窗口 #\(item.windowID)" : item.bundleIdentifier)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button(item.isAggregatedHidden ? "移至显示" : "移至隐藏") {
+                state.isBusyMoving = true
+                MenuBarClicker.shared.moveItem(item, toVisible: item.isAggregatedHidden) {
+                    state.isBusyMoving = false
+                }
+            }
+            .disabled(state.isBusyMoving)
+            .controlSize(.small)
+
+            Toggle("始终隐藏", isOn: Binding(
+                get: { settings.foreverHiddenIDs.contains(item.stableIdentifier) },
+                set: { _ in
+                    settings.toggleForeverHidden(item.stableIdentifier)
+                    _ = MenuBarScanner.shared.scan()
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+// MARK: - Permissions Pane
+
+struct PermissionsPane: View {
+    @ObservedObject var permissions: PermissionManager
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                SectionHeaderRow(
+                    icon: "checkmark.shield.fill",
+                    color: Color(red: 0.18, green: 0.74, blue: 0.42),
+                    title: "权限设置"
+                )
+
+                Text("WLP MenuBar 需要以下两项系统权限才能在聚合模式下截取隐藏图标、识别应用归属并触发原生菜单点击：")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+
+                SettingsCard {
+                    VStack(spacing: 16) {
+                        PermissionRow(
+                            title: "屏幕录制权限",
+                            subtitle: "用于采集隐藏菜单栏图标的清晰截图，在悬浮聚合菜单栏中展示",
+                            granted: permissions.hasScreenRecording
+                        ) {
+                            permissions.requestScreenRecording()
+                        }
+
+                        Divider()
+
+                        PermissionRow(
+                            title: "辅助功能权限",
+                            subtitle: "用于识别菜单栏图标所属应用、检测菜单栏空白区域及模拟点击/移动图标",
+                            granted: permissions.hasAccessibility
+                        ) {
+                            permissions.requestAccessibility()
+                        }
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button("重新检查权限状态") {
+                        permissions.refresh()
+                    }
+                    Button("重启 WLP MenuBar 使权限生效") {
+                        relaunchApp()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    Spacer()
+                }
+
+                Text("提示：macOS 在首次开启「屏幕录制」或重新编译应用后，需要点击上方「重启 WLP MenuBar」。如果系统设置中开关已显示打开但此处仍提示未授权，请在系统设置列表中选中 WLP MenuBar.app，点击左下角「-」删除后重新「+」添加即可。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(24)
+        }
+    }
+
+    private func relaunchApp() {
+        let bundlePath = Bundle.main.bundlePath
+        let task = Process()
+        task.launchPath = "/bin/sh"
+        task.arguments = ["-c", "sleep 0.5 && open \"\(bundlePath)\""]
+        try? task.run()
+        NSApp.terminate(nil)
+    }
+}
+
+private struct PermissionRow: View {
+    let title: String
+    let subtitle: String
+    let granted: Bool
+    let onAuthorize: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 22))
+                .foregroundColor(granted ? .green : .orange)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if granted {
+                Text("已授权")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.12))
+                    .clipShape(Capsule())
+            } else {
+                Button("去授权") {
+                    onAuthorize()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+            }
+        }
+    }
+}
+
+// MARK: - Reusable UI Components
+
+private struct SectionHeaderRow: View {
+    let icon: String
+    let color: Color
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(color)
+                    .frame(width: 24, height: 24)
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+        }
+    }
+}
+
+private struct SettingsCard<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+    }
+}
+
+private struct RadioOptionRow: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(isSelected ? Color.purple : Color.primary.opacity(0.15))
+                        .frame(width: 15, height: 15)
+                    if isSelected {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundColor(.primary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
