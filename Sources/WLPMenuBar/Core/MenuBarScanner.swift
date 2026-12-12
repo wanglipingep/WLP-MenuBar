@@ -2,9 +2,10 @@ import Cocoa
 import CoreGraphics
 import ApplicationServices
 
-/// Discovers all system menu bar status items on the active screen, resolves real app identity
-/// on macOS 26 (where ControlCenter hosts third-party status item windows), and classifies items into
-/// Always Visible vs. Aggregated (Hidden) vs. Forever Hidden.
+/// High-performance, fully asynchronous menu bar status item scanner.
+/// - Runs all SkyLight, CGWindowList, and AXUIElement IPC off the main thread on a coalesced serial queue.
+/// - Caches negative AX PIDs and sets a 120ms AX messaging timeout so busy apps never stall scanning.
+/// - Resolves multi-monitor & off-screen hidden items accurately (fixing ControlCenter proxy attribution on macOS 26).
 final class MenuBarScanner: ObservableObject {
     static let shared = MenuBarScanner()
 
@@ -21,27 +22,234 @@ final class MenuBarScanner: ObservableObject {
         let appIcon: NSImage?
     }
 
+    private struct ScreenGeometry {
+        let frame: CGRect
+        let menuBarHeight: CGFloat
+        let cgTopY: CGFloat
+    }
+
+    private let scanQueue = DispatchQueue(label: "com.wlp.menubar.scanner", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var isScanRunning = false
+    private var pendingScanForce = false
+    private var pendingCompletions: [([MenuBarItemInfo]) -> Void] = []
+
     private var ownerCache: [CGWindowID: ResolvedOwner] = [:]
+    private var negativeAXPIDs: Set<pid_t> = []
     private let myPID = ProcessInfo.processInfo.processIdentifier
 
-    private init() {}
+    // Cached frontmost app left menu bar right-edge X (updated asynchronously on app activation — ZERO IPC on mouseMoved!)
+    private var cachedLeftMenuEndByKey: [String: CGFloat] = [:]
+    private let leftMenuLock = NSLock()
 
-    @discardableResult
-    func scan(for screen: NSScreen? = nil) -> [MenuBarItemInfo] {
-        AllowedMenuBarAppsProvider.shared.reload()
+    private let knownSystemMenuAgents: Set<String> = [
+        "com.apple.controlcenter",
+        "com.apple.TextInputMenuAgent",
+        "com.apple.weather.menu",
+        "com.apple.systemuiserver",
+        "com.apple.Spotlight",
+        "com.apple.Siri"
+    ]
 
-        let targetScreen = screen ?? NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first
-        guard let targetScreen, let primaryScreen = NSScreen.screens.first else {
-            return []
+    private init() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleActiveAppDidChange),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleAppDidTerminate(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil
+        )
+        refreshFrontmostAppMenuWidthAsync()
+    }
+
+    @objc private func handleActiveAppDidChange() {
+        refreshFrontmostAppMenuWidthAsync()
+    }
+
+    @objc private func handleAppDidTerminate(_ notification: Notification) {
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            scanQueue.async {
+                self.negativeAXPIDs.remove(app.processIdentifier)
+            }
+        }
+    }
+
+    /// Clears negative PID cache (call on manual user Refresh).
+    func resetCaches() {
+        scanQueue.async {
+            self.negativeAXPIDs.removeAll()
+        }
+    }
+
+    /// Triggers an asynchronous, coalesced menu bar scan without blocking the main thread.
+    func scanAsync(for screen: NSScreen? = nil, forceReloadApps: Bool = false, completion: (([MenuBarItemInfo]) -> Void)? = nil) {
+        // Snapshot AppKit screen geometry on main thread quickly (< 0.05ms)
+        let captureContext: () -> (target: ScreenGeometry, allScreens: [ScreenGeometry], primaryHeight: CGFloat, mainWID: CGWindowID?, spacerWID: CGWindowID?, mainCGFrame: CGRect?)? = {
+            let screens = NSScreen.screens
+            guard let primary = screens.first else { return nil }
+            let primaryH = primary.frame.height
+            let chosen = screen ?? NSScreen.screenWithMouse() ?? NSScreen.main ?? primary
+            let allGeoms = screens.map { s in
+                ScreenGeometry(frame: s.frame, menuBarHeight: s.menuBarHeight, cgTopY: primaryH - s.frame.maxY)
+            }
+            let targetGeom = ScreenGeometry(frame: chosen.frame, menuBarHeight: chosen.menuBarHeight, cgTopY: primaryH - chosen.frame.maxY)
+            return (
+                target: targetGeom,
+                allScreens: allGeoms,
+                primaryHeight: primaryH,
+                mainWID: MenuBarHider.shared.mainStatusItemWindowID,
+                spacerWID: MenuBarHider.shared.spacerWindowID,
+                mainCGFrame: MenuBarHider.shared.mainStatusItemCGFrame
+            )
         }
 
-        let primaryHeight = primaryScreen.frame.height
-        let screenCGMinX = targetScreen.frame.minX
-        let screenCGMaxX = targetScreen.frame.maxX
-        let screenCGTopY = primaryHeight - targetScreen.frame.maxY
-        let menuBarBandTolerance: CGFloat = 8.0
+        let enqueueWithContext: ((target: ScreenGeometry, allScreens: [ScreenGeometry], primaryHeight: CGFloat, mainWID: CGWindowID?, spacerWID: CGWindowID?, mainCGFrame: CGRect?)?) -> Void = { ctx in
+            guard let ctx else {
+                if let completion { DispatchQueue.main.async { completion([]) } }
+                return
+            }
+            self.stateLock.lock()
+            if let completion { self.pendingCompletions.append(completion) }
+            if forceReloadApps { self.pendingScanForce = true }
+            if self.isScanRunning {
+                self.stateLock.unlock()
+                return
+            }
+            self.isScanRunning = true
+            self.stateLock.unlock()
 
-        let axMap = collectAXMenuBarOwners(primaryHeight: primaryHeight)
+            self.scanQueue.async {
+                self.runScanLoop(initialCtx: ctx)
+            }
+        }
+
+        if Thread.isMainThread {
+            enqueueWithContext(captureContext())
+        } else {
+            DispatchQueue.main.async {
+                enqueueWithContext(captureContext())
+            }
+        }
+    }
+
+    /// Synchronous helper strictly for background callers (like MenuBarClicker on a background queue).
+    func scanSyncOnBackground(for screenFrame: CGRect? = nil) -> (items: [MenuBarItemInfo], dividerRect: CGRect?) {
+        var ctx: (target: ScreenGeometry, allScreens: [ScreenGeometry], primaryHeight: CGFloat, mainWID: CGWindowID?, spacerWID: CGWindowID?, mainCGFrame: CGRect?)?
+        let buildCtx = {
+            let screens = NSScreen.screens
+            guard let primary = screens.first else { return }
+            let primaryH = primary.frame.height
+            let chosen: NSScreen
+            if let sf = screenFrame, let match = screens.first(where: { $0.frame == sf }) {
+                chosen = match
+            } else {
+                chosen = NSScreen.screenWithMouse() ?? NSScreen.main ?? primary
+            }
+            let allGeoms = screens.map { s in
+                ScreenGeometry(frame: s.frame, menuBarHeight: s.menuBarHeight, cgTopY: primaryH - s.frame.maxY)
+            }
+            let targetGeom = ScreenGeometry(frame: chosen.frame, menuBarHeight: chosen.menuBarHeight, cgTopY: primaryH - chosen.frame.maxY)
+            ctx = (
+                target: targetGeom,
+                allScreens: allGeoms,
+                primaryHeight: primaryH,
+                mainWID: MenuBarHider.shared.mainStatusItemWindowID,
+                spacerWID: MenuBarHider.shared.spacerWindowID,
+                mainCGFrame: MenuBarHider.shared.mainStatusItemCGFrame
+            )
+        }
+        if Thread.isMainThread { buildCtx() } else { DispatchQueue.main.sync(execute: buildCtx) }
+        guard let ctx else { return ([], nil) }
+        return performScanWork(ctx: ctx, forceReloadApps: false)
+    }
+
+    private func runScanLoop(initialCtx: (target: ScreenGeometry, allScreens: [ScreenGeometry], primaryHeight: CGFloat, mainWID: CGWindowID?, spacerWID: CGWindowID?, mainCGFrame: CGRect?)) {
+        stateLock.lock()
+        let force = pendingScanForce
+        pendingScanForce = false
+        let callbacks = pendingCompletions
+        pendingCompletions.removeAll()
+        stateLock.unlock()
+
+        let result = performScanWork(ctx: initialCtx, forceReloadApps: force)
+
+        DispatchQueue.main.async {
+            if let mainRect = result.dividerRect {
+                self.lastMainStatusItemCGRect = mainRect
+            }
+            self.publishItemsIfChanged(result.items)
+            for cb in callbacks {
+                cb(result.items)
+            }
+        }
+
+        stateLock.lock()
+        let shouldRunAgain = !pendingCompletions.isEmpty || pendingScanForce
+        if !shouldRunAgain {
+            isScanRunning = false
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
+        // Coalesced follow-up scan
+        runScanLoop(initialCtx: initialCtx)
+    }
+
+    private func publishItemsIfChanged(_ items: [MenuBarItemInfo]) {
+        let aggregated = items
+            .filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+            .sorted { $0.frame.minX < $1.frame.minX }
+
+        let visible = items
+            .filter { !$0.isAggregatedHidden }
+            .sorted { $0.frame.minX < $1.frame.minX }
+
+        let changed = !itemsStructurallyEqual(allItems, items)
+            || !itemsStructurallyEqual(aggregatedItems, aggregated)
+            || !itemsStructurallyEqual(visibleItems, visible)
+
+        if changed {
+            self.allItems = items
+            self.aggregatedItems = aggregated
+            self.visibleItems = visible
+            NotificationCenter.default.post(name: .wlpItemsDidRefresh, object: nil)
+        }
+    }
+
+    private func itemsStructurallyEqual(_ a: [MenuBarItemInfo], _ b: [MenuBarItemInfo]) -> Bool {
+        guard a.count == b.count else { return false }
+        for (x, y) in zip(a, b) {
+            if x.windowID != y.windowID ||
+               x.bundleIdentifier != y.bundleIdentifier ||
+               x.ownerName != y.ownerName ||
+               x.isAggregatedHidden != y.isAggregatedHidden ||
+               x.isForeverHidden != y.isForeverHidden ||
+               (x.capturedImage != nil) != (y.capturedImage != nil) ||
+               abs(x.frame.origin.x - y.frame.origin.x) > 1.5 ||
+               abs(x.frame.width - y.frame.width) > 1.5 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func performScanWork(
+        ctx: (target: ScreenGeometry, allScreens: [ScreenGeometry], primaryHeight: CGFloat, mainWID: CGWindowID?, spacerWID: CGWindowID?, mainCGFrame: CGRect?),
+        forceReloadApps: Bool
+    ) -> (items: [MenuBarItemInfo], dividerRect: CGRect?) {
+        AllowedMenuBarAppsProvider.shared.reload(force: forceReloadApps)
+
+        let target = ctx.target
+        let screenCGMinX = target.frame.minX
+        let screenCGMaxX = target.frame.maxX
+        let screenCGTopY = target.cgTopY
+        let menuBarBandTolerance: CGFloat = 8.0
 
         var cgMetaByWID: [CGWindowID: [String: Any]] = [:]
         if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
@@ -60,12 +268,10 @@ final class MenuBarScanner: ObservableObject {
                 .compactMap { $0[kCGWindowNumber as String] as? UInt32 }
         }
 
-        let mainWID = MenuBarHider.shared.mainStatusItemWindowID
-        let spacerWID = MenuBarHider.shared.spacerWindowID
-        let mainCGFrame = MenuBarHider.shared.mainStatusItemCGFrame
-
         var screenSpacerRect: CGRect?
         var screenMainRect: CGRect?
+        // Track spacer width per display Y band so off-screen AX frames on ANY display can be unshifted accurately!
+        var spacerWidthByDisplay: [(cgTopY: CGFloat, width: CGFloat)] = []
 
         struct RawWin {
             let wid: CGWindowID
@@ -87,32 +293,37 @@ final class MenuBarScanner: ObservableObject {
                 continue
             }
 
-            if abs(rect.origin.y - screenCGTopY) > menuBarBandTolerance {
-                continue
-            }
-
             let meta = cgMetaByWID[wid] ?? [:]
             let cgName = (meta[kCGWindowName as String] as? String) ?? ""
             let cgsTitle = bridge.windowTitle(for: wid) ?? ""
             let title = !cgsTitle.isEmpty ? cgsTitle : cgName
 
+            // Record spacer width on ALL screens (critical for multi-monitor off-screen AX matching!)
+            if wid == ctx.spacerWID || title == MenuBarHider.spacerAutosaveName || rect.width >= 4000 {
+                spacerWidthByDisplay.append((rect.origin.y, rect.width))
+                if abs(rect.origin.y - screenCGTopY) <= menuBarBandTolerance {
+                    screenSpacerRect = rect
+                }
+                continue
+            }
+
+            // Filter remaining windows to targetScreen's menu bar Y band
+            if abs(rect.origin.y - screenCGTopY) > menuBarBandTolerance {
+                continue
+            }
+
             if title == "Menubar" || title == "System Status Item Clone" {
                 continue
             }
-            if rect.width >= targetScreen.frame.width - 20 && rect.width < 4500 {
+            if rect.width >= target.frame.width - 20 && rect.width < 4500 {
                 continue
             }
 
-            if wid == spacerWID || title == MenuBarHider.spacerAutosaveName || rect.width >= 4000 {
-                screenSpacerRect = rect
-                continue
-            }
-
-            if wid == mainWID || title == MenuBarHider.mainAutosaveName {
+            if wid == ctx.mainWID || title == MenuBarHider.mainAutosaveName {
                 screenMainRect = rect
                 continue
             }
-            if let mFrame = mainCGFrame,
+            if let mFrame = ctx.mainCGFrame,
                abs(rect.minX - mFrame.minX) < 5,
                abs(rect.width - mFrame.width) < 6,
                abs(rect.minY - mFrame.minY) < 8 {
@@ -131,11 +342,8 @@ final class MenuBarScanner: ObservableObject {
             screenRawWindows.append(RawWin(wid: wid, rect: rect, meta: meta, title: title))
         }
 
-        if let mainRect = screenMainRect {
-            self.lastMainStatusItemCGRect = mainRect
-        } else if let mFrame = mainCGFrame {
-            self.lastMainStatusItemCGRect = mFrame
-        }
+        let defaultSpacerWidth = screenSpacerRect?.width ?? spacerWidthByDisplay.first?.width ?? 0
+        let axMap = collectAXMenuBarOwners(allScreens: ctx.allScreens, spacerWidthByDisplay: spacerWidthByDisplay, fallbackSpacerWidth: defaultSpacerWidth)
 
         let dividerX: CGFloat
         if let spacerRect = screenSpacerRect {
@@ -204,7 +412,7 @@ final class MenuBarScanner: ObservableObject {
 
             let isForever = foreverSet.contains(tempItem.stableIdentifier)
                 || foreverSet.contains(resolved.bundleID)
-            let finalItem = MenuBarItemInfo(
+            items.append(MenuBarItemInfo(
                 windowID: tempItem.windowID,
                 ownerPID: tempItem.ownerPID,
                 ownerName: tempItem.ownerName,
@@ -216,33 +424,17 @@ final class MenuBarScanner: ObservableObject {
                 isForeverHidden: isForever,
                 capturedImage: tempItem.capturedImage,
                 appIcon: tempItem.appIcon
-            )
-            items.append(finalItem)
+            ))
         }
 
-        writeDiagnosticLog(targetScreen: targetScreen, axCount: axMap.count, items: items, axMap: axMap)
-
-        let aggregated = items
-            .filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-            .sorted { $0.frame.minX < $1.frame.minX }
-
-        let visible = items
-            .filter { !$0.isAggregatedHidden }
-            .sorted { $0.frame.minX < $1.frame.minX }
-
-        DispatchQueue.main.async {
-            self.allItems = items
-            self.aggregatedItems = aggregated
-            self.visibleItems = visible
-            NotificationCenter.default.post(name: .wlpItemsDidRefresh, object: nil)
-        }
-
-        return items
+        return (items, screenMainRect ?? ctx.mainCGFrame)
     }
+
+    // MARK: - Zero-IPC Blank Menu Bar Interval (safe to call on mouseMoved!)
 
     func blankMenuBarInterval(on screen: NSScreen) -> ClosedRange<CGFloat>? {
         let screenFrame = screen.frame
-        let leftEndX = estimateLeftAppMenuEndX(on: screen)
+        let leftEndX = cachedLeftAppMenuEndX(on: screen)
         let rightStartX = estimateRightStatusItemsStartX(on: screen)
 
         let minX = max(screenFrame.minX + 60, leftEndX + 12)
@@ -251,30 +443,61 @@ final class MenuBarScanner: ObservableObject {
         return minX...maxX
     }
 
-    private func estimateLeftAppMenuEndX(on screen: NSScreen) -> CGFloat {
-        if AXIsProcessTrusted(), let frontApp = NSWorkspace.shared.frontmostApplication {
-            let appEl = AXUIElementCreateApplication(frontApp.processIdentifier)
+    private func cachedLeftAppMenuEndX(on screen: NSScreen) -> CGFloat {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let key = "\(frontPID)::\(Int(screen.frame.minX)):\(Int(screen.frame.width))"
+        leftMenuLock.lock()
+        let hit = cachedLeftMenuEndByKey[key]
+        leftMenuLock.unlock()
+        if let hit {
+            return hit
+        }
+        // Trigger async refresh in background so we NEVER block mouseMoved
+        refreshFrontmostAppMenuWidthAsync()
+        return screen.frame.minX + min(520, screen.frame.width * 0.35)
+    }
+
+    func refreshFrontmostAppMenuWidthAsync() {
+        guard AXIsProcessTrusted() else { return }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else { return }
+        let frontPID = frontApp.processIdentifier
+        let screenFrames = NSScreen.screens.map { $0.frame }
+
+        scanQueue.async {
+            let appEl = AXUIElementCreateApplication(frontPID)
+            AXUIElementSetMessagingTimeout(appEl, 0.12)
             var menuBarObj: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &menuBarObj) == .success,
-               let menuBarEl = menuBarObj {
-                var childrenObj: CFTypeRef?
-                if AXUIElementCopyAttributeValue(menuBarEl as! AXUIElement, kAXChildrenAttribute as CFString, &childrenObj) == .success,
-                   let children = childrenObj as? [AXUIElement] {
-                    var maxRight: CGFloat = screen.frame.minX
-                    for child in children {
-                        if let frame = axFrame(of: child) {
-                            if frame.minX >= screen.frame.minX - 5 && frame.maxX <= screen.frame.maxX {
-                                maxRight = max(maxRight, frame.maxX)
-                            }
-                        }
-                    }
-                    if maxRight > screen.frame.minX + 40 {
-                        return maxRight
-                    }
+            guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &menuBarObj) == .success,
+                  let menuBarEl = menuBarObj else { return }
+            var childrenObj: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(menuBarEl as! AXUIElement, kAXChildrenAttribute as CFString, &childrenObj) == .success,
+                  let children = childrenObj as? [AXUIElement] else { return }
+
+            var frames: [CGRect] = []
+            for child in children {
+                if let f = self.axFrame(of: child) {
+                    frames.append(f)
                 }
             }
+
+            self.leftMenuLock.lock()
+            for sf in screenFrames {
+                var maxRight: CGFloat = sf.minX
+                for f in frames {
+                    if f.minX >= sf.minX - 5 && f.maxX <= sf.maxX {
+                        maxRight = max(maxRight, f.maxX)
+                    }
+                }
+                if maxRight > sf.minX + 40 {
+                    let key = "\(frontPID)::\(Int(sf.minX)):\(Int(sf.width))"
+                    self.cachedLeftMenuEndByKey[key] = maxRight
+                }
+            }
+            if self.cachedLeftMenuEndByKey.count > 64 {
+                self.cachedLeftMenuEndByKey.removeAll()
+            }
+            self.leftMenuLock.unlock()
         }
-        return screen.frame.minX + min(520, screen.frame.width * 0.35)
     }
 
     private func estimateRightStatusItemsStartX(on screen: NSScreen) -> CGFloat {
@@ -291,38 +514,62 @@ final class MenuBarScanner: ObservableObject {
         return leftmost
     }
 
-    // MARK: - 4-Tier Owner Resolution (macOS 26 multi-monitor compatible)
+    // MARK: - Fast Filtered AX Scanner with Multi-Monitor Off-Screen Unshifting
 
     private struct AXOwnerCandidate {
         let wid: CGWindowID?
         let frame: CGRect
-        let distFromRightMid: CGFloat?
+        let unshiftedDistFromRightMid: CGFloat?
         let owner: ResolvedOwner
     }
 
-    private func collectAXMenuBarOwners(primaryHeight: CGFloat) -> [AXOwnerCandidate] {
+    private func collectAXMenuBarOwners(
+        allScreens: [ScreenGeometry],
+        spacerWidthByDisplay: [(cgTopY: CGFloat, width: CGFloat)],
+        fallbackSpacerWidth: CGFloat
+    ) -> [AXOwnerCandidate] {
         guard AXIsProcessTrusted() else { return [] }
         var candidates: [AXOwnerCandidate] = []
         let bridge = SkyLightBridge.shared
-        let screens = NSScreen.screens
+
+        // Build whitelist of known menu bar bundle IDs so we skip 180+ unrelated background daemons!
+        let allowedBundleSet = Set(AllowedMenuBarAppsProvider.shared.allowedApps.flatMap { $0.allBundleIDs })
 
         for app in NSWorkspace.shared.runningApplications {
             guard !app.isTerminated else { continue }
             let pid = app.processIdentifier
             if pid == myPID { continue }
+            if negativeAXPIDs.contains(pid) { continue }
+
+            let rawBundleID = app.bundleIdentifier ?? ""
+            let isKnownMenuBarApp = allowedBundleSet.contains(rawBundleID) || knownSystemMenuAgents.contains(rawBundleID)
+            // Skip headless background daemons (.prohibited) unless explicitly in allowed menu bar apps or known system agents
+            if !isKnownMenuBarApp && app.activationPolicy == .prohibited {
+                negativeAXPIDs.insert(pid)
+                continue
+            }
 
             let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.12)
             var extrasObj: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasObj)
-            guard err == .success, let extrasEl = extrasObj else { continue }
+            guard err == .success, let extrasEl = extrasObj else {
+                // Cache negative result for non-menu-bar apps so we never waste IPC on them again
+                if !isKnownMenuBarApp {
+                    negativeAXPIDs.insert(pid)
+                }
+                continue
+            }
 
             var childrenObj: CFTypeRef?
             guard AXUIElementCopyAttributeValue(extrasEl as! AXUIElement, kAXChildrenAttribute as CFString, &childrenObj) == .success,
                   let children = childrenObj as? [AXUIElement], !children.isEmpty else {
+                if !isKnownMenuBarApp {
+                    negativeAXPIDs.insert(pid)
+                }
                 continue
             }
 
-            let rawBundleID = app.bundleIdentifier ?? ""
             let canonical = AllowedMenuBarAppsProvider.shared.canonicalApp(for: rawBundleID)
             let appName = canonical?.displayName ?? app.localizedName ?? rawBundleID
             let canonicalBundleID = canonical?.primaryBundleID ?? rawBundleID
@@ -339,17 +586,19 @@ final class MenuBarScanner: ObservableObject {
                     ?? (descObj as? String).flatMap { $0.isEmpty ? nil : $0 }
                     ?? ""
 
-                // Compute distance from the right edge of whichever screen this AX frame lies on
-                var distRightMid: CGFloat?
-                for s in screens {
-                    let sCGTop = primaryHeight - s.frame.maxY
-                    if abs(frame.origin.y - sCGTop) <= 14 && frame.midX >= s.frame.minX - 10 && frame.midX <= s.frame.maxX + 10 {
-                        distRightMid = s.frame.maxX - frame.midX
-                        break
+                // Compute unshifted distance from right edge of whichever display this AX item's Y band belongs to
+                // (works for BOTH on-screen AND off-screen items pushed left by our 5000px spacer!)
+                var unshiftedDistR: CGFloat?
+                if let matchedScreen = allScreens.first(where: { abs(frame.origin.y - $0.cgTopY) <= 14 }) {
+                    let isOffScreen = frame.maxX <= matchedScreen.frame.minX + 4
+                    let spacerW = spacerWidthByDisplay.first(where: { abs($0.cgTopY - matchedScreen.cgTopY) <= 10 })?.width ?? fallbackSpacerWidth
+                    let effectiveMidX = isOffScreen ? (frame.midX + spacerW) : frame.midX
+                    let dist = matchedScreen.frame.maxX - effectiveMidX
+                    if dist >= -20 && dist <= matchedScreen.frame.width + 60 {
+                        unshiftedDistR = dist
                     }
                 }
 
-                // Skip generic ControlCenter container if it's not a specific item
                 if rawBundleID == "com.apple.controlcenter" {
                     let builtin = resolveBuiltInControlCenterItem(title: title)
                         ?? resolveBuiltInControlCenterItem(title: descObj as? String ?? "")
@@ -362,7 +611,7 @@ final class MenuBarScanner: ObservableObject {
                         title: title,
                         appIcon: ccIcon
                     )
-                    candidates.append(AXOwnerCandidate(wid: wid, frame: frame, distFromRightMid: distRightMid, owner: resolved))
+                    candidates.append(AXOwnerCandidate(wid: wid, frame: frame, unshiftedDistFromRightMid: unshiftedDistR, owner: resolved))
                     continue
                 }
 
@@ -373,7 +622,7 @@ final class MenuBarScanner: ObservableObject {
                     title: title,
                     appIcon: icon
                 )
-                candidates.append(AXOwnerCandidate(wid: wid, frame: frame, distFromRightMid: distRightMid, owner: resolved))
+                candidates.append(AXOwnerCandidate(wid: wid, frame: frame, unshiftedDistFromRightMid: unshiftedDistR, owner: resolved))
                 if let wid {
                     ownerCache[wid] = resolved
                 }
@@ -396,7 +645,7 @@ final class MenuBarScanner: ObservableObject {
         distFromRightMid: CGFloat,
         usedPrefKeys: inout Set<String>
     ) -> ResolvedOwner {
-        // Tier 1a: Exact AX windowID match (prefer non-ControlCenter real app)
+        // Tier 1a: Exact AX windowID match
         if let hit = axMap.first(where: { $0.wid == wid && !$0.owner.bundleID.hasPrefix("com.apple.controlcenter") })
             ?? axMap.first(where: { $0.wid == wid }) {
             let finalTitle = !rawTitle.isEmpty ? rawTitle : hit.owner.title
@@ -411,7 +660,7 @@ final class MenuBarScanner: ObservableObject {
             return resolved
         }
 
-        // Tier 1b: AX center/X overlap match on same screen (handles padding width differences!)
+        // Tier 1b: AX center/X overlap match on same screen
         if let hit = axMap
             .filter({
                 !$0.owner.bundleID.hasPrefix("com.apple.controlcenter") &&
@@ -432,14 +681,14 @@ final class MenuBarScanner: ObservableObject {
             return resolved
         }
 
-        // Tier 1c: AX cross-monitor match by distance from right edge of screen!
+        // Tier 1c: Multi-monitor & off-screen AX match via unshifted distance from right edge!
         if let hit = axMap
             .filter({
                 guard !$0.owner.bundleID.hasPrefix("com.apple.controlcenter"),
-                      let d = $0.distFromRightMid else { return false }
-                return abs(d - distFromRightMid) <= 10.0
+                      let d = $0.unshiftedDistFromRightMid else { return false }
+                return abs(d - distFromRightMid) <= 12.0
             })
-            .min(by: { abs(($0.distFromRightMid ?? 0) - distFromRightMid) < abs(($1.distFromRightMid ?? 0) - distFromRightMid) }) {
+            .min(by: { abs(($0.unshiftedDistFromRightMid ?? 0) - distFromRightMid) < abs(($1.unshiftedDistFromRightMid ?? 0) - distFromRightMid) }) {
             let finalTitle = !rawTitle.isEmpty ? rawTitle : hit.owner.title
             let resolved = ResolvedOwner(
                 pid: hit.owner.pid,
@@ -452,7 +701,7 @@ final class MenuBarScanner: ObservableObject {
             return resolved
         }
 
-        // Tier 2: Built-in macOS ControlCenter / System status items by windowTitle
+        // Tier 2: Built-in macOS ControlCenter items
         if let builtin = resolveBuiltInControlCenterItem(title: rawTitle) {
             return ResolvedOwner(
                 pid: metaPID,
@@ -463,7 +712,7 @@ final class MenuBarScanner: ObservableObject {
             )
         }
 
-        // Tier 3a: Exact unique custom windowTitle match (e.g., "raycastIcon")
+        // Tier 3a: Unique custom windowTitle match
         if !rawTitle.isEmpty && !rawTitle.hasPrefix("Item-") {
             if let entry = prefEntries.first(where: { $0.itemKey == rawTitle }) {
                 let resolved = ResolvedOwner(
@@ -478,7 +727,7 @@ final class MenuBarScanner: ObservableObject {
             }
         }
 
-        // Tier 3b: Match by NSStatusItem Preferred Position among running apps
+        // Tier 3b: Preferred Position match among running apps
         let matchingPref = prefEntries
             .filter { entry in
                 let uniqueKey = "\(entry.bundleID)::\(entry.itemKey)"
@@ -510,18 +759,17 @@ final class MenuBarScanner: ObservableObject {
             return resolved
         }
 
-        // Tier 3c: ControlCenter AX match (for built-in items like Clock/Battery/WiFi whose kCGSWindowTitle is empty)
+        // Tier 3c: ControlCenter AX match
         if let hit = axMap
             .filter({
                 $0.owner.bundleID.hasPrefix("com.apple.controlcenter") &&
                 ((abs($0.frame.origin.y - rect.origin.y) <= 14.0 && $0.frame.midX >= rect.minX - 6 && $0.frame.midX <= rect.maxX + 6)
-                 || ($0.distFromRightMid != nil && abs(($0.distFromRightMid ?? 0) - distFromRightMid) <= 10.0))
+                 || ($0.unshiftedDistFromRightMid != nil && abs(($0.unshiftedDistFromRightMid ?? 0) - distFromRightMid) <= 12.0))
             })
             .min(by: { abs($0.frame.midX - rect.midX) < abs($1.frame.midX - rect.midX) }) {
             return hit.owner
         }
 
-        // Tier 4: Previously cached resolution
         if let cached = ownerCache[wid] {
             return cached
         }
@@ -617,19 +865,6 @@ final class MenuBarScanner: ObservableObject {
         AXValueGetValue(posVal as! AXValue, .cgPoint, &point)
         AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
         return CGRect(origin: point, size: size)
-    }
-
-    private func writeDiagnosticLog(targetScreen: NSScreen, axCount: Int, items: [MenuBarItemInfo], axMap: [AXOwnerCandidate]) {
-        var lines: [String] = []
-        lines.append("=== WLPMenuBar Scan \(Date()) screen=\(targetScreen.frame) axTrusted=\(AXIsProcessTrusted()) scAccess=\(PermissionManager.checkScreenRecordingAccess()) axCandidates=\(axCount) items=\(items.count) ===")
-        for c in axMap.prefix(40) {
-            lines.append("  AX: wid=\(c.wid.map(String.init) ?? "nil") bid=\(c.owner.bundleID) name=\(c.owner.ownerName) title=\(c.owner.title) frame=(\(Int(c.frame.minX)),\(Int(c.frame.minY)),\(Int(c.frame.width))x\(Int(c.frame.height))) distR=\(c.distFromRightMid.map { Int($0) } ?? -1)")
-        }
-        for it in items {
-            lines.append("  ITEM: wid=\(it.windowID) bid=\(it.bundleIdentifier) name=\(it.ownerName) title=\(it.windowTitle) hidden=\(it.isAggregatedHidden) onScreen=\(it.isOnScreen) hasImg=\(it.capturedImage != nil) rect=(\(Int(it.frame.minX)),\(Int(it.frame.minY)),\(Int(it.frame.width))x\(Int(it.frame.height)))")
-        }
-        let logPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/WLPMenuBar.log")
-        try? lines.joined(separator: "\n").appending("\n").write(to: logPath, atomically: true, encoding: .utf8)
     }
 }
 

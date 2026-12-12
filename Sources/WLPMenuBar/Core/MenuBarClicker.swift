@@ -45,31 +45,39 @@ final class MenuBarClicker {
             let clickPoint = CGPoint(x: targetRect.midX, y: targetRect.midY)
             self.postMenuBarClick(at: clickPoint, windowID: item.windowID, rightClick: rightClick)
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                let updated = MenuBarScanner.shared.scan()
-                if let match = updated.first(where: { $0.windowID == item.windowID }) {
-                    MenuBarCapturer.shared.captureItems([match], forceRefresh: true) {}
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                MenuBarScanner.shared.scanAsync { updated in
+                    if let match = updated.first(where: { $0.windowID == item.windowID }) {
+                        MenuBarCapturer.shared.captureItems([match], forceRefresh: true) {}
+                    }
                 }
             }
         }
     }
 
     /// Moves a menu bar item to either the Visible side (right of WLP icon) or Hidden/Aggregated side (left of WLP icon)
-    /// using iBar's exact macOS 26 protocol: cgSessionEventTap + ControlCenter PID drag with windowNumber (field 51).
+    /// on the EXACT display that hosts `item.frame`, using iBar's macOS 26 CGEvent protocol.
     func moveItem(_ item: MenuBarItemInfo, toVisible: Bool, completion: @escaping () -> Void) {
-        guard let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first else {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else {
             completion()
             return
         }
-        let wasRevealed = MenuBarHider.shared.isTemporarilyRevealed
-        let screenMinX = screen.frame.minX
-        let screenMaxX = screen.frame.maxX
+        let primaryH = primary.frame.height
+        // Pick the EXACT screen matching item.frame.origin.y (fixes multi-monitor mismatch!)
+        let screen = screens.first(where: { abs((primaryH - $0.frame.maxY) - item.frame.origin.y) <= 12 })
+            ?? NSScreen.screenWithMouse()
+            ?? NSScreen.main
+            ?? primary
 
-        // Temporarily collapse spacer so the target icon sits on-screen in the menu bar
+        let wasRevealed = MenuBarHider.shared.isTemporarilyRevealed
+        let screenFrame = screen.frame
+        let screenMinX = screenFrame.minX
+        let screenMaxX = screenFrame.maxX
+
         MenuBarHider.shared.temporarilyRevealItems(autoHideAfter: 0)
 
         DispatchQueue.global(qos: .userInteractive).async {
-            // Wait until the target icon is physically on-screen
             var sourceRect = item.frame
             for _ in 0..<25 {
                 usleep(20_000)
@@ -80,12 +88,9 @@ final class MenuBarClicker {
                 }
             }
 
-            // Refresh WLP main status item exact CG rect on the active screen
-            var wlpRect: CGRect?
-            DispatchQueue.main.sync {
-                _ = MenuBarScanner.shared.scan(for: screen)
-                wlpRect = MenuBarScanner.shared.lastMainStatusItemCGRect ?? MenuBarHider.shared.mainStatusItemCGFrame
-            }
+            // Get WLP main status item exact CG rect on THIS SAME screen (off the main thread!)
+            let scanRes = MenuBarScanner.shared.scanSyncOnBackground(for: screenFrame)
+            let wlpRect = scanRes.dividerRect
 
             guard let dividerRect = wlpRect else {
                 DispatchQueue.main.async {
@@ -95,7 +100,6 @@ final class MenuBarClicker {
                 return
             }
 
-            // Already on the requested side?
             if toVisible && sourceRect.midX > dividerRect.maxX {
                 DispatchQueue.main.async {
                     if !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
@@ -112,7 +116,6 @@ final class MenuBarClicker {
             }
 
             let startPt = CGPoint(x: sourceRect.midX, y: sourceRect.midY)
-            // Land clearly past WLP icon so WindowServer/ControlCenter commits the new preferred position
             let endX: CGFloat
             if toVisible {
                 endX = min(screenMaxX - 180, dividerRect.maxX + max(24, sourceRect.width * 0.7))
@@ -140,9 +143,10 @@ final class MenuBarClicker {
                     MenuBarHider.shared.hideHiddenItems()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    let items = MenuBarScanner.shared.scan()
-                    MenuBarCapturer.shared.captureItems(items) {}
-                    completion()
+                    MenuBarScanner.shared.scanAsync { items in
+                        MenuBarCapturer.shared.captureItems(items) {}
+                        completion()
+                    }
                 }
             }
         }

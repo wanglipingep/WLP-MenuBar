@@ -581,8 +581,9 @@ final class AppSettings: ObservableObject {
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 MenuBarHider.shared.hideHiddenItems()
-                let items = MenuBarScanner.shared.scan()
-                MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+                    MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                }
             }
         }
     }

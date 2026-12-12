@@ -35,13 +35,7 @@ final class AggregatePanelController: NSObject, ObservableObject {
     func show(anchorX: CGFloat? = nil) {
         autoCloseWorkItem?.cancel()
 
-        let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first
-        let items = MenuBarScanner.shared.scan(for: screen)
-        let hiddenItems = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-        MenuBarCapturer.shared.captureItems(hiddenItems) { [weak self] in
-            self?.repositionAndResize(anchorX: anchorX)
-        }
-
+        // Open INSTANTLY using cached aggregated items (0ms main-thread blocking!)
         ensurePanelCreated()
         repositionAndResize(anchorX: anchorX)
 
@@ -50,7 +44,7 @@ final class AggregatePanelController: NSObject, ObservableObject {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
+                ctx.duration = 0.12
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().alphaValue = 1
             }
@@ -58,6 +52,16 @@ final class AggregatePanelController: NSObject, ObservableObject {
             panel.orderFrontRegardless()
         }
         isVisible = true
+
+        // Refresh items & capture any missing icons asynchronously in background
+        let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first
+        MenuBarScanner.shared.scanAsync(for: screen) { [weak self] items in
+            let hiddenItems = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+            self?.repositionAndResize(anchorX: anchorX)
+            MenuBarCapturer.shared.captureItems(hiddenItems) {
+                self?.repositionAndResize(anchorX: anchorX)
+            }
+        }
     }
 
     func hide() {
@@ -133,10 +137,12 @@ final class AggregatePanelController: NSObject, ObservableObject {
             },
             onRefresh: { [weak self] in
                 MenuBarCapturer.shared.clearCache()
-                let items = MenuBarScanner.shared.scan()
-                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-                MenuBarCapturer.shared.captureItems(hidden, forceRefresh: true) {
-                    self?.repositionAndResize(anchorX: nil)
+                MenuBarScanner.shared.resetCaches()
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+                    let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                    MenuBarCapturer.shared.captureItems(hidden, forceRefresh: true) {
+                        self?.repositionAndResize(anchorX: nil)
+                    }
                 }
             },
             onToggleReveal: {

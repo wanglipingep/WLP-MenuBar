@@ -61,10 +61,11 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
             self.window = win
         }
 
-        // Refresh data whenever opening preferences
+        // Refresh data asynchronously whenever opening preferences (0ms window open lag!)
         PermissionManager.shared.refresh()
-        let items = MenuBarScanner.shared.scan()
-        MenuBarCapturer.shared.captureItems(items) {}
+        MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+            MenuBarCapturer.shared.captureItems(items) {}
+        }
 
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -131,7 +132,7 @@ struct PreferencesRootView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .padding(.top, 10)
 
-            Text("版本 1.0.0 · 聚合模式")
+            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0") · 聚合模式")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .padding(.top, 2)
@@ -146,8 +147,9 @@ struct PreferencesRootView: View {
                     ) {
                         state.selectedTab = tab
                         if tab == .layout {
-                            let items = MenuBarScanner.shared.scan()
-                            MenuBarCapturer.shared.captureItems(items) {}
+                            MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+                                MenuBarCapturer.shared.captureItems(items) {}
+                            }
                         }
                     }
                 }
@@ -566,8 +568,9 @@ struct MenuBarLayoutPane: View {
                 Button {
                     MenuBarHider.shared.toggleTemporaryReveal()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        let items = MenuBarScanner.shared.scan()
-                        MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                        MenuBarScanner.shared.scanAsync { items in
+                            MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                        }
                     }
                 } label: {
                     Label(MenuBarHider.shared.isTemporarilyRevealed ? "收起隐藏图标" : "临时展开", systemImage: "eye")
@@ -575,8 +578,10 @@ struct MenuBarLayoutPane: View {
 
                 Button {
                     MenuBarCapturer.shared.clearCache()
-                    let items = MenuBarScanner.shared.scan()
-                    MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                    MenuBarScanner.shared.resetCaches()
+                    MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+                        MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                    }
                 } label: {
                     Label("刷新图标", systemImage: "arrow.clockwise")
                 }
@@ -765,7 +770,7 @@ private struct UnifiedAppLayoutRow: View {
                     state.isBusyMoving = false
                 }
             } else {
-                _ = MenuBarScanner.shared.scan()
+                MenuBarScanner.shared.scanAsync()
             }
 
         case .aggregated:
@@ -775,7 +780,7 @@ private struct UnifiedAppLayoutRow: View {
                     state.isBusyMoving = false
                 }
             } else {
-                _ = MenuBarScanner.shared.scan()
+                MenuBarScanner.shared.scanAsync()
             }
 
         case .foreverHidden:
@@ -785,70 +790,9 @@ private struct UnifiedAppLayoutRow: View {
                     state.isBusyMoving = false
                 }
             } else {
-                _ = MenuBarScanner.shared.scan()
+                MenuBarScanner.shared.scanAsync()
             }
         }
-    }
-}
-
-private struct LayoutItemRow: View {
-    let item: MenuBarItemInfo
-    @ObservedObject var state: PreferencesViewState
-    @ObservedObject var settings: AppSettings
-
-    var body: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(0.06))
-                    .frame(width: 34, height: 26)
-
-                if let img = item.capturedImage {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: 28, maxHeight: 20)
-                } else if let icon = item.appIcon {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 18, height: 18)
-                } else {
-                    Image(systemName: "app.dashed")
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.displayName)
-                    .font(.system(size: 13, weight: .medium))
-                Text(item.bundleIdentifier.isEmpty ? "窗口 #\(item.windowID)" : item.bundleIdentifier)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button(item.isAggregatedHidden ? "移至显示" : "移至隐藏") {
-                state.isBusyMoving = true
-                MenuBarClicker.shared.moveItem(item, toVisible: item.isAggregatedHidden) {
-                    state.isBusyMoving = false
-                }
-            }
-            .disabled(state.isBusyMoving)
-            .controlSize(.small)
-
-            Toggle("始终隐藏", isOn: Binding(
-                get: { settings.foreverHiddenIDs.contains(item.stableIdentifier) },
-                set: { _ in
-                    settings.toggleForeverHidden(item.stableIdentifier)
-                    _ = MenuBarScanner.shared.scan()
-                }
-            ))
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-        }
-        .padding(.vertical, 3)
     }
 }
 

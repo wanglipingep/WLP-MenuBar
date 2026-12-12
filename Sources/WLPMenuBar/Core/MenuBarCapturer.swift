@@ -15,6 +15,7 @@ final class MenuBarCapturer {
     private var cache: [CacheKey: NSImage] = [:]
     private let cacheLock = NSLock()
     private var isCapturing = false
+    private var lastColorSampleTime: Date = .distantPast
 
     private typealias CGWindowListCreateImageFromArrayFunc = @convention(c) (
         CGRect,
@@ -86,111 +87,116 @@ final class MenuBarCapturer {
             DispatchQueue.main.async { completion() }
             return
         }
+
+        let needsColorSample = forceRefresh || Date().timeIntervalSince(lastColorSampleTime) > 60.0
+        if targets.isEmpty && !needsColorSample {
+            DispatchQueue.main.async { completion() }
+            return
+        }
         isCapturing = true
 
         Task {
             defer { self.isCapturing = false }
 
-            let snap: ScreenCaptureSnapshot? = await MainActor.run {
-                guard let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first,
-                      let primary = NSScreen.screens.first else {
-                    return nil
+            // Fast path: capture transparent single-window icons via CGWindowListCreateImageFromArray first
+            // (avoids expensive SCShareableContent IPC when all targets succeed cleanly!)
+            var remainingTargets: [MenuBarItemInfo] = []
+            var capturedAny = false
+            for item in targets {
+                if let winImg = captureWithLegacyWindowArray(windowID: item.windowID), !isNearlyEmpty(winImg) {
+                    let pointSize = NSSize(width: max(16, item.frame.width), height: max(16, item.frame.height))
+                    let nsImg = NSImage(cgImage: winImg, size: pointSize)
+                    self.storeCachedImage(nsImg, for: item.windowID, isDark: dark)
+                    capturedAny = true
+                } else {
+                    remainingTargets.append(item)
                 }
-                let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-                let screenCGTop = primary.frame.height - screen.frame.maxY
-                let mbHeight = screen.menuBarHeight
-                let stripRect = CGRect(x: screen.frame.minX, y: screenCGTop, width: screen.frame.width, height: mbHeight)
-                // Choose a blank x inside the menu bar to sample its true background color
-                let blank = MenuBarScanner.shared.blankMenuBarInterval(on: screen)
-                let sampleGlobalX = blank.map { ($0.lowerBound + $0.upperBound) / 2.0 } ?? (screen.frame.minX + screen.frame.width * 0.45)
-                let sampleLocalX = max(20, min(screen.frame.width - 40, sampleGlobalX - screen.frame.minX))
-                return ScreenCaptureSnapshot(
-                    displayID: displayID,
-                    scale: screen.backingScaleFactor,
-                    stripRect: stripRect,
-                    menuBarHeight: mbHeight,
-                    sampleLocalX: sampleLocalX
-                )
             }
 
-            var scWindowMap: [CGWindowID: SCWindow] = [:]
-            var scDisplays: [SCDisplay] = []
-            if #available(macOS 14.0, *) {
-                if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
-                    for win in content.windows {
-                        scWindowMap[win.windowID] = win
+            // Only invoke ScreenCaptureKit if we need to sample menu bar color or capture remaining fallback targets
+            if needsColorSample || !remainingTargets.isEmpty {
+                let snap: ScreenCaptureSnapshot? = await MainActor.run {
+                    guard let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first,
+                          let primary = NSScreen.screens.first else {
+                        return nil
                     }
-                    scDisplays = content.displays
+                    let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+                    let screenCGTop = primary.frame.height - screen.frame.maxY
+                    let mbHeight = screen.menuBarHeight
+                    let stripRect = CGRect(x: screen.frame.minX, y: screenCGTop, width: screen.frame.width, height: mbHeight)
+                    let blank = MenuBarScanner.shared.blankMenuBarInterval(on: screen)
+                    let sampleGlobalX = blank.map { ($0.lowerBound + $0.upperBound) / 2.0 } ?? (screen.frame.minX + screen.frame.width * 0.45)
+                    let sampleLocalX = max(20, min(screen.frame.width - 40, sampleGlobalX - screen.frame.minX))
+                    return ScreenCaptureSnapshot(
+                        displayID: displayID,
+                        scale: screen.backingScaleFactor,
+                        stripRect: stripRect,
+                        menuBarHeight: mbHeight,
+                        sampleLocalX: sampleLocalX
+                    )
                 }
-            }
 
-            // Sample the real background color of the user's top system menu bar
-            var displayStripImage: CGImage?
-            if #available(macOS 14.0, *), let snap {
-                let matchingDisplay = scDisplays.first(where: { $0.displayID == snap.displayID }) ?? scDisplays.first
-                if let matchingDisplay,
-                   let stripImg = await captureDisplayStrip(display: matchingDisplay, height: snap.menuBarHeight, scale: snap.scale) {
-                    displayStripImage = stripImg
-                    if let sampled = sampleColorFromMenuBarStrip(stripImg, sampleLocalX: snap.sampleLocalX, scale: snap.scale) {
-                        await MainActor.run {
-                            AppSettings.shared.sampledMenuBarColor = sampled
+                var scWindowMap: [CGWindowID: SCWindow] = [:]
+                var scDisplays: [SCDisplay] = []
+                if #available(macOS 14.0, *) {
+                    if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
+                        for win in content.windows {
+                            scWindowMap[win.windowID] = win
+                        }
+                        scDisplays = content.displays
+                    }
+                }
+
+                var displayStripImage: CGImage?
+                if #available(macOS 14.0, *), let snap, (needsColorSample || !remainingTargets.isEmpty) {
+                    let matchingDisplay = scDisplays.first(where: { $0.displayID == snap.displayID }) ?? scDisplays.first
+                    if let matchingDisplay,
+                       let stripImg = await captureDisplayStrip(display: matchingDisplay, height: snap.menuBarHeight, scale: snap.scale) {
+                        displayStripImage = stripImg
+                        if needsColorSample,
+                           let sampled = sampleColorFromMenuBarStrip(stripImg, sampleLocalX: snap.sampleLocalX, scale: snap.scale) {
+                            self.lastColorSampleTime = Date()
+                            await MainActor.run {
+                                AppSettings.shared.sampledMenuBarColor = sampled
+                            }
                         }
                     }
                 }
-            }
 
-            guard !targets.isEmpty else {
-                await MainActor.run { completion() }
-                return
-            }
-
-            var capturedAny = false
-            for item in targets {
-                var cgImg: CGImage?
-
-                // 1. Primary: Transparent single-window capture via CGWindowListCreateImageFromArray
-                //    (produces clean alpha-transparent icons with NO background box on macOS 26!)
-                if let winImg = captureWithLegacyWindowArray(windowID: item.windowID), !isNearlyEmpty(winImg) {
-                    cgImg = winImg
-                }
-
-                // 2. Secondary: ScreenCaptureKit single-window capture (also alpha-transparent!)
-                if cgImg == nil,
-                   #available(macOS 14.0, *),
-                   let scWin = scWindowMap[item.windowID],
-                   let scImg = await captureWithScreenCaptureKit(window: scWin, scale: snap?.scale ?? 2.0),
-                   !isNearlyEmpty(scImg) {
-                    cgImg = scImg
-                }
-
-                // 3. Last-resort fallback for on-screen items if transparent capture returned blank
-                if cgImg == nil, item.isOnScreen, let snap, let stripImg = displayStripImage,
-                   item.frame.minX >= snap.stripRect.minX - 1,
-                   item.frame.maxX <= snap.stripRect.maxX + 1 {
-                    let localX = max(0, (item.frame.minX - snap.stripRect.minX) * snap.scale)
-                    let localY = max(0, (item.frame.minY - snap.stripRect.minY) * snap.scale)
-                    let cropW = min(CGFloat(stripImg.width) - localX, item.frame.width * snap.scale)
-                    let cropH = min(CGFloat(stripImg.height) - localY, item.frame.height * snap.scale)
-                    if cropW >= 2 && cropH >= 2 {
-                        cgImg = stripImg.cropping(to: CGRect(x: localX, y: localY, width: cropW, height: cropH))
+                for item in remainingTargets {
+                    var cgImg: CGImage?
+                    if #available(macOS 14.0, *),
+                       let scWin = scWindowMap[item.windowID],
+                       let scImg = await captureWithScreenCaptureKit(window: scWin, scale: snap?.scale ?? 2.0),
+                       !isNearlyEmpty(scImg) {
+                        cgImg = scImg
                     }
-                }
 
-                if let cgImg, !isNearlyEmpty(cgImg) {
-                    let pointSize = NSSize(
-                        width: max(16, item.frame.width),
-                        height: max(16, item.frame.height)
-                    )
-                    let nsImg = NSImage(cgImage: cgImg, size: pointSize)
-                    self.storeCachedImage(nsImg, for: item.windowID, isDark: dark)
-                    capturedAny = true
+                    if cgImg == nil, item.isOnScreen, let snap, let stripImg = displayStripImage,
+                       item.frame.minX >= snap.stripRect.minX - 1,
+                       item.frame.maxX <= snap.stripRect.maxX + 1 {
+                        let localX = max(0, (item.frame.minX - snap.stripRect.minX) * snap.scale)
+                        let localY = max(0, (item.frame.minY - snap.stripRect.minY) * snap.scale)
+                        let cropW = min(CGFloat(stripImg.width) - localX, item.frame.width * snap.scale)
+                        let cropH = min(CGFloat(stripImg.height) - localY, item.frame.height * snap.scale)
+                        if cropW >= 2 && cropH >= 2 {
+                            cgImg = stripImg.cropping(to: CGRect(x: localX, y: localY, width: cropW, height: cropH))
+                        }
+                    }
+
+                    if let cgImg, !isNearlyEmpty(cgImg) {
+                        let pointSize = NSSize(width: max(16, item.frame.width), height: max(16, item.frame.height))
+                        let nsImg = NSImage(cgImage: cgImg, size: pointSize)
+                        self.storeCachedImage(nsImg, for: item.windowID, isDark: dark)
+                        capturedAny = true
+                    }
                 }
             }
 
             let didCapture = capturedAny
             await MainActor.run {
                 if didCapture {
-                    _ = MenuBarScanner.shared.scan()
+                    MenuBarScanner.shared.scanAsync()
                 }
                 completion()
             }

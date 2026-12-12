@@ -55,14 +55,35 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
         return "\(home)/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist"
     }()
 
+    private var lastControlCenterPlistMTime: Date?
+    private var lastRunningBundleIDs: Set<String> = []
+    private var appInfoCache: [String: (name: String, url: URL?, icon: NSImage)] = [:]
+    private var prefPosCache: [String: (mtime: Date?, entries: [(String, CGFloat)])] = [:]
+    private let reloadLock = NSLock()
+
     private init() {
-        reload()
+        reload(force: true)
     }
 
-    func reload() {
+    /// Reloads the macOS "Allow in the Menu Bar" app list incrementally.
+    /// Safe to call from any background thread; skips redundant disk I/O and icon loading when nothing changed.
+    func reload(force: Bool = false) {
+        reloadLock.lock()
+        defer { reloadLock.unlock() }
+
         let myBundleID = Bundle.main.bundleIdentifier ?? "com.wlp.menubar"
         let runningApps = NSWorkspace.shared.runningApplications
         let runningBundleIDs = Set(runningApps.compactMap { $0.bundleIdentifier })
+
+        let plistMTime = (try? FileManager.default.attributesOfItem(atPath: controlCenterGroupPlistPath)[.modificationDate]) as? Date
+        if !force,
+           !allowedApps.isEmpty,
+           plistMTime == lastControlCenterPlistMTime,
+           runningBundleIDs == lastRunningBundleIDs {
+            return
+        }
+        lastControlCenterPlistMTime = plistMTime
+        lastRunningBundleIDs = runningBundleIDs
 
         var parsedApps: [AllowedMenuBarApp] = []
         var seenPrimary = Set<String>()
@@ -213,7 +234,9 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
 
         self.statusItemPrefEntries = entries
         DispatchQueue.main.async {
-            self.allowedApps = parsedApps
+            if self.allowedApps != parsedApps {
+                self.allowedApps = parsedApps
+            }
         }
     }
 
@@ -241,6 +264,9 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
         fallbackBundleIDs: [String],
         runningApps: [NSRunningApplication]
     ) -> (name: String, url: URL?, icon: NSImage) {
+        if let cached = appInfoCache[primaryBundleID] {
+            return cached
+        }
         let ws = NSWorkspace.shared
         let allCandidates = [primaryBundleID] + fallbackBundleIDs
 
@@ -249,7 +275,9 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
                 let rawName = FileManager.default.displayName(atPath: url.path)
                 let cleanName = rawName.hasSuffix(".app") ? String(rawName.dropLast(4)) : rawName
                 let icon = ws.icon(forFile: url.path)
-                return (cleanName, url, icon)
+                let res = (cleanName, Optional(url), icon)
+                appInfoCache[primaryBundleID] = res
+                return res
             }
         }
 
@@ -257,32 +285,49 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
             if let running = runningApps.first(where: { $0.bundleIdentifier == bid }) {
                 let name = running.localizedName ?? bid
                 let icon = running.icon ?? ws.icon(for: .applicationBundle)
-                return (name, running.bundleURL, icon)
+                let res = (name, running.bundleURL, icon)
+                appInfoCache[primaryBundleID] = res
+                return res
             }
         }
 
         let shortName = primaryBundleID.components(separatedBy: ".").last ?? primaryBundleID
-        return (shortName, nil, ws.icon(for: .applicationBundle))
+        let fallback = (shortName, Optional<URL>.none, ws.icon(for: .applicationBundle))
+        appInfoCache[primaryBundleID] = fallback
+        return fallback
     }
 
     private func readPreferredPositions(for bundleID: String) -> [(String, CGFloat)] {
-        var dict: [String: Any]?
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidatePaths = [
             "\(home)/Library/Preferences/\(bundleID).plist",
             "\(home)/Library/Containers/\(bundleID)/Data/Library/Preferences/\(bundleID).plist"
         ]
+
+        var matchedPath: String?
+        var mtime: Date?
         for path in candidatePaths {
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-                dict = plist
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: path) {
+                matchedPath = path
+                mtime = attrs[.modificationDate] as? Date
                 break
             }
         }
-        if dict == nil, let suite = UserDefaults(suiteName: bundleID) {
-            dict = suite.dictionaryRepresentation()
+
+        if let cached = prefPosCache[bundleID], cached.mtime == mtime {
+            return cached.entries
         }
-        guard let dict else { return [] }
+
+        var dict: [String: Any]?
+        if let path = matchedPath,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            dict = plist
+        }
+        guard let dict else {
+            prefPosCache[bundleID] = (mtime, [])
+            return []
+        }
 
         let prefix = "NSStatusItem Preferred Position "
         var result: [(String, CGFloat)] = []
@@ -292,6 +337,7 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
                 result.append((itemKey, CGFloat(num.doubleValue)))
             }
         }
+        prefPosCache[bundleID] = (mtime, result)
         return result
     }
 }

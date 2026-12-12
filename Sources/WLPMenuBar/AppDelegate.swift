@@ -15,18 +15,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start global triggers (blank-space click & 0.5s hover)
         MenuBarTriggerMonitor.shared.start()
 
-        // Initial scan & icon capture after status items settle
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            let items = MenuBarScanner.shared.scan()
-            MenuBarCapturer.shared.captureItems(items) {}
+        // Initial async scan & icon capture after status items settle
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+                MenuBarCapturer.shared.captureItems(items) {}
+            }
         }
 
-        // Periodic light refresh so newly launched/quit menu bar apps stay synced
-        periodicScanTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { _ in
+        // Gentle 30-second background sync (all heavy work runs off main thread and skips unchanged items)
+        periodicScanTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
             guard !AggregatePanelController.shared.isVisible else { return }
-            let items = MenuBarScanner.shared.scan()
-            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-            MenuBarCapturer.shared.captureItems(hidden) {}
+            MenuBarScanner.shared.scanAsync { items in
+                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                MenuBarCapturer.shared.captureItems(hidden) {}
+            }
         }
 
         // Show preferences window on launch so double-clicking the app gives immediate visual feedback
@@ -142,30 +144,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func workspaceDidLaunchApp(_ notification: Notification) {
         let launchedBundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            let items = MenuBarScanner.shared.scan()
-            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-            MenuBarCapturer.shared.captureItems(hidden) {}
+            MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                MenuBarCapturer.shared.captureItems(hidden) {}
 
-            // Automatically enforce any saved Display/Aggregate/ForeverHidden preference for the newly launched app!
-            guard let bid = launchedBundleID else { return }
-            let canonicalID = AllowedMenuBarAppsProvider.shared.canonicalApp(for: bid)?.primaryBundleID ?? bid
-            guard let desired = AppSettings.shared.savedLayoutMode(for: canonicalID),
-                  let liveItem = items.first(where: { $0.bundleIdentifier == canonicalID || $0.bundleIdentifier == bid }) else {
-                return
-            }
-            let wantsVisible = (desired == .alwaysVisible)
-            let isCurrentlyVisible = !liveItem.isAggregatedHidden
-            if wantsVisible != isCurrentlyVisible {
-                MenuBarClicker.shared.moveItem(liveItem, toVisible: wantsVisible) {}
+                guard let bid = launchedBundleID else { return }
+                let canonicalID = AllowedMenuBarAppsProvider.shared.canonicalApp(for: bid)?.primaryBundleID ?? bid
+                guard let desired = AppSettings.shared.savedLayoutMode(for: canonicalID),
+                      let liveItem = items.first(where: { $0.bundleIdentifier == canonicalID || $0.bundleIdentifier == bid }) else {
+                    return
+                }
+                let wantsVisible = (desired == .alwaysVisible)
+                let isCurrentlyVisible = !liveItem.isAggregatedHidden
+                if wantsVisible != isCurrentlyVisible {
+                    MenuBarClicker.shared.moveItem(liveItem, toVisible: wantsVisible) {}
+                }
             }
         }
     }
 
     @objc private func workspaceDidChange() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            let items = MenuBarScanner.shared.scan()
-            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-            MenuBarCapturer.shared.captureItems(hidden) {}
+            MenuBarScanner.shared.scanAsync { items in
+                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                MenuBarCapturer.shared.captureItems(hidden) {}
+            }
         }
     }
 
@@ -179,8 +182,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuRefreshIcons() {
         MenuBarCapturer.shared.clearCache()
-        let items = MenuBarScanner.shared.scan()
-        MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+        MenuBarScanner.shared.resetCaches()
+        MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
+            MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+        }
     }
 
     @objc private func menuOpenGeneral() {

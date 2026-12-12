@@ -115,17 +115,32 @@ final class PermissionManager: ObservableObject {
 
     private init() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        startPollingIfNeeded()
+    }
+
+    private func startPollingIfNeeded() {
+        guard timer == nil else { return }
+        guard !hasAccessibility || !hasScreenRecording else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refresh()
         }
     }
 
     func refresh() {
-        let ax = AXIsProcessTrusted()
-        let sc = Self.checkScreenRecordingAccess()
-        DispatchQueue.main.async {
-            if self.hasAccessibility != ax { self.hasAccessibility = ax }
-            if self.hasScreenRecording != sc { self.hasScreenRecording = sc }
+        DispatchQueue.global(qos: .utility).async {
+            let ax = AXIsProcessTrusted()
+            let sc = Self.checkScreenRecordingAccess()
+            DispatchQueue.main.async {
+                if self.hasAccessibility != ax { self.hasAccessibility = ax }
+                if self.hasScreenRecording != sc { self.hasScreenRecording = sc }
+                if ax && sc {
+                    // Stop polling completely once both permissions are granted!
+                    self.timer?.invalidate()
+                    self.timer = nil
+                } else {
+                    self.startPollingIfNeeded()
+                }
+            }
         }
     }
 
