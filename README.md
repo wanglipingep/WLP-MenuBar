@@ -95,7 +95,7 @@ cd WLP-MenuBar
 ./scripts/package_dmg.sh
 ```
 
-打包产物位于 `build/WLP-MenuBar-1.1.1.dmg`。
+打包产物位于 `build/WLP-MenuBar-1.2.0.dmg`。
 
 ---
 

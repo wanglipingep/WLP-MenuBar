@@ -33,7 +33,7 @@ struct AllowedMenuBarApp: Identifiable, Hashable {
 }
 
 /// Reads macOS 26's "Allow in the Menu Bar" (允许在菜单栏显示) registry from ControlCenter's group preferences,
-/// deduplicates helper sub-entries, and loads NSStatusItem Preferred Position entries for accurate attribution.
+/// filters cross-process child pollution in `menuItemLocations`, and loads NSStatusItem Preferred Position entries.
 final class AllowedMenuBarAppsProvider: ObservableObject {
     static let shared = AllowedMenuBarAppsProvider()
 
@@ -49,6 +49,8 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
     }
 
     private(set) var statusItemPrefEntries: [StatusItemPrefEntry] = []
+    private var canonicalLookup: [String: AllowedMenuBarApp] = [:]
+    private let lookupLock = NSLock()
 
     private let controlCenterGroupPlistPath: String = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -85,10 +87,6 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
         lastControlCenterPlistMTime = plistMTime
         lastRunningBundleIDs = runningBundleIDs
 
-        var parsedApps: [AllowedMenuBarApp] = []
-        var seenPrimary = Set<String>()
-        var helperToParent = [String: String]()
-
         // First pass: collect raw entries from ControlCenter's trackedApplications
         var rawPairs: [(primary: String, items: [String], isAllowed: Bool)] = []
         if let data = try? Data(contentsOf: URL(fileURLWithPath: controlCenterGroupPlistPath)),
@@ -112,17 +110,38 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
                 if primary == myBundleID || itemIDs.contains(myBundleID) { continue }
 
                 rawPairs.append((primary, itemIDs, isAllowed))
-                // Track helper bundle IDs that belong to a parent main app
-                for h in itemIDs where h != primary {
-                    helperToParent[h] = primary
-                }
             }
         }
 
-        // Second pass: build deduplicated app list (skip standalone helper duplicates if parent app is already listed)
+        let allPrimaries = Set(rawPairs.map { $0.primary })
+        var helperToParent = [String: String]()
+        var cleanedPairs: [(primary: String, items: [String], isAllowed: Bool)] = []
+
         for pair in rawPairs {
+            let parentResolved = resolveAppInfo(primaryBundleID: pair.primary, fallbackBundleIDs: [], runningApps: runningApps)
+            let parentAppPath = parentResolved.url?.path
+            var validHelpers: [String] = [pair.primary]
+
+            for h in pair.items where h != pair.primary {
+                // Only merge `h` as a helper of `pair.primary` if it is genuinely related (same bundle family or embedded inside Parent.app)
+                // — prevents IDE/launcher apps (like Antigravity) from absorbing independent apps spawned from their terminal!
+                if isGenuineHelper(helperID: h, parentID: pair.primary, parentAppPath: parentAppPath, allPrimaries: allPrimaries) {
+                    if !validHelpers.contains(h) {
+                        validHelpers.append(h)
+                    }
+                    helperToParent[h] = pair.primary
+                }
+            }
+            cleanedPairs.append((pair.primary, validHelpers, pair.isAllowed))
+        }
+
+        // Second pass: build deduplicated app list (skip standalone helper duplicates if parent app is already listed)
+        var parsedApps: [AllowedMenuBarApp] = []
+        var seenPrimary = Set<String>()
+
+        for pair in cleanedPairs {
             if let parent = helperToParent[pair.primary],
-               rawPairs.contains(where: { $0.primary == parent }) {
+               cleanedPairs.contains(where: { $0.primary == parent }) {
                 continue
             }
             if seenPrimary.contains(pair.primary) { continue }
@@ -134,7 +153,7 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
 
             parsedApps.append(AllowedMenuBarApp(
                 primaryBundleID: pair.primary,
-                menuItemBundleIDs: pair.items.isEmpty ? [pair.primary] : pair.items,
+                menuItemBundleIDs: pair.items,
                 displayName: resolved.name,
                 appURL: resolved.url,
                 appIcon: resolved.icon,
@@ -175,6 +194,20 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
             }
             return a.displayName.localizedStandardCompare(b.displayName) == .orderedAscending
         }
+
+        // Build O(1) canonical bundleID lookup (exact primary match ALWAYS wins over helper match)
+        var newLookup: [String: AllowedMenuBarApp] = [:]
+        for app in parsedApps {
+            for hid in app.menuItemBundleIDs where newLookup[hid] == nil {
+                newLookup[hid] = app
+            }
+        }
+        for app in parsedApps {
+            newLookup[app.primaryBundleID] = app
+        }
+        lookupLock.lock()
+        self.canonicalLookup = newLookup
+        lookupLock.unlock()
 
         // Build NSStatusItem Preferred Position lookup table
         var entries: [StatusItemPrefEntry] = []
@@ -240,9 +273,41 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
         }
     }
 
-    /// Maps any helper or primary bundleID to its canonical AllowedMenuBarApp if known.
+    /// O(1) thread-safe lookup mapping any helper or primary bundleID to its canonical AllowedMenuBarApp.
     func canonicalApp(for bundleID: String) -> AllowedMenuBarApp? {
-        allowedApps.first { $0.allBundleIDs.contains(bundleID) }
+        lookupLock.lock()
+        defer { lookupLock.unlock() }
+        return canonicalLookup[bundleID]
+    }
+
+    private func isGenuineHelper(helperID: String, parentID: String, parentAppPath: String?, allPrimaries: Set<String>) -> Bool {
+        let hLow = helperID.lowercased()
+        let pLow = parentID.lowercased()
+        if hLow.hasPrefix(pLow) || pLow.hasPrefix(hLow) {
+            return true
+        }
+        // Check if embedded inside Parent.app/Contents/...
+        if let parentPath = parentAppPath,
+           let helperURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: helperID),
+           helperURL.path.hasPrefix(parentPath + "/") {
+            return true
+        }
+        // Known vendor pairs (e.g. com.docker.docker -> com.electron.dockerdesktop)
+        let pParts = pLow.split(separator: ".")
+        let hParts = hLow.split(separator: ".")
+        if let pLast = pParts.last, let hLast = hParts.last,
+           pLast.count >= 4 && (hLast.contains(pLast) || pLast.contains(hLast)) {
+            return true
+        }
+        // If helperID is NOT registered as an independent top-level app in trackedApplications and has no standalone .app bundle in /Applications, allow it
+        if !allPrimaries.contains(helperID) {
+            if let helperURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: helperID),
+               helperURL.path.hasPrefix("/Applications/") {
+                return false
+            }
+            return true
+        }
+        return false
     }
 
     private func extractBundleID(from dict: [String: Any]?) -> String? {
@@ -276,7 +341,9 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
                 let cleanName = rawName.hasSuffix(".app") ? String(rawName.dropLast(4)) : rawName
                 let icon = ws.icon(forFile: url.path)
                 let res = (cleanName, Optional(url), icon)
-                appInfoCache[primaryBundleID] = res
+                if !fallbackBundleIDs.isEmpty || bid == primaryBundleID {
+                    appInfoCache[primaryBundleID] = res
+                }
                 return res
             }
         }
@@ -286,14 +353,18 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
                 let name = running.localizedName ?? bid
                 let icon = running.icon ?? ws.icon(for: .applicationBundle)
                 let res = (name, running.bundleURL, icon)
-                appInfoCache[primaryBundleID] = res
+                if !fallbackBundleIDs.isEmpty || bid == primaryBundleID {
+                    appInfoCache[primaryBundleID] = res
+                }
                 return res
             }
         }
 
         let shortName = primaryBundleID.components(separatedBy: ".").last ?? primaryBundleID
         let fallback = (shortName, Optional<URL>.none, ws.icon(for: .applicationBundle))
-        appInfoCache[primaryBundleID] = fallback
+        if !fallbackBundleIDs.isEmpty {
+            appInfoCache[primaryBundleID] = fallback
+        }
         return fallback
     }
 
@@ -334,7 +405,12 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
         for (k, v) in dict where k.hasPrefix(prefix) {
             let itemKey = String(k.dropFirst(prefix.count))
             if let num = v as? NSNumber {
-                result.append((itemKey, CGFloat(num.doubleValue)))
+                var pos = CGFloat(num.doubleValue)
+                // Normalize positions saved while a 5000px (~5003px) spacer was expanded
+                while pos > 4200 {
+                    pos -= 5003.0
+                }
+                result.append((itemKey, max(0, pos)))
             }
         }
         prefPosCache[bundleID] = (mtime, result)

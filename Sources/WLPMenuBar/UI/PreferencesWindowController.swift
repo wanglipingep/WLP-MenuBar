@@ -48,6 +48,7 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
                 permissions: PermissionManager.shared
             )
             let hosting = NSHostingController(rootView: rootView)
+            hosting.sizingOptions = []
             let win = NSWindow(contentViewController: hosting)
             win.title = "WLP MenuBar 设置"
             win.titleVisibility = .hidden
@@ -61,10 +62,10 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
             self.window = win
         }
 
-        // Refresh data asynchronously whenever opening preferences (0ms window open lag!)
         PermissionManager.shared.refresh()
-        MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-            MenuBarCapturer.shared.captureItems(items) {}
+        MenuBarScanner.shared.scanAsync(forceReloadApps: tab == .layout) { items in
+            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+            MenuBarCapturer.shared.captureItems(hidden) {}
         }
 
         NSApp.activate(ignoringOtherApps: true)
@@ -74,7 +75,8 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
 
 final class PreferencesViewState: ObservableObject {
     @Published var selectedTab: PreferencesTab = .general
-    @Published var isBusyMoving: Bool = false
+    /// Optimistic target visibility per app bundleID while an async move is in flight (zero UI flicker!).
+    @Published var pendingModeByBundleID: [String: MenuBarItemVisibility] = [:]
 }
 
 // MARK: - Root Preferences View
@@ -120,7 +122,6 @@ struct PreferencesRootView: View {
         VStack(spacing: 0) {
             Spacer().frame(height: 36)
 
-            // Original WLP MenuBar App Icon (loaded directly from AppIcon.icns)
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .interpolation(.high)
@@ -132,7 +133,7 @@ struct PreferencesRootView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .padding(.top, 10)
 
-            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0") · 聚合模式")
+            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0") · 聚合模式")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .padding(.top, 2)
@@ -148,7 +149,8 @@ struct PreferencesRootView: View {
                         state.selectedTab = tab
                         if tab == .layout {
                             MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                                MenuBarCapturer.shared.captureItems(items) {}
+                                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                                MenuBarCapturer.shared.captureItems(hidden) {}
                             }
                         }
                     }
@@ -219,7 +221,7 @@ private struct SidebarTabButton: View {
     }
 }
 
-// MARK: - General Settings Pane (matches iBar 3.0.0 Aggregation Mode screenshot)
+// MARK: - General Settings Pane
 
 struct GeneralSettingsPane: View {
     @ObservedObject var settings: AppSettings
@@ -227,7 +229,6 @@ struct GeneralSettingsPane: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                // Section 1: 通用设置
                 VStack(alignment: .leading, spacing: 12) {
                     SectionHeaderRow(
                         icon: "paperplane.fill",
@@ -273,7 +274,6 @@ struct GeneralSettingsPane: View {
                                         .labelsHidden()
                                         .frame(width: 140)
 
-                                        // Live visual spacing preview
                                         HStack(spacing: settings.spacingPreset.previewGapWidth) {
                                             Image(systemName: "wifi")
                                             Image(systemName: "battery.100")
@@ -296,7 +296,6 @@ struct GeneralSettingsPane: View {
                     }
                 }
 
-                // Section 2: 聚合模式专用功能
                 VStack(alignment: .leading, spacing: 12) {
                     SectionHeaderRow(
                         icon: "square.grid.2x2.fill",
@@ -354,7 +353,9 @@ struct GeneralSettingsPane: View {
                                     .frame(width: 190)
                                     .onChange(of: settings.iconStyle) { newVal in
                                         if newVal == .custom && settings.customIconData == nil {
-                                            chooseCustomIcon()
+                                            DispatchQueue.main.async {
+                                                chooseCustomIcon()
+                                            }
                                         }
                                     }
 
@@ -379,7 +380,6 @@ struct GeneralSettingsPane: View {
                                         .labelsHidden()
                                         .frame(width: 210)
 
-                                        // Live mini swatch preview of current panel background
                                         panelBackgroundPreviewPill
                                     }
 
@@ -389,7 +389,12 @@ struct GeneralSettingsPane: View {
                                                 get: { settings.customPanelColor.swiftUIColor },
                                                 set: { newColor in
                                                     if let nsColor = NSColor(newColor).usingColorSpace(.sRGB) {
-                                                        settings.customPanelColor = CodableRGBA(nsColor: nsColor)
+                                                        let rgba = CodableRGBA(nsColor: nsColor)
+                                                        DispatchQueue.main.async {
+                                                            if settings.customPanelColor != rgba {
+                                                                settings.customPanelColor = rgba
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             ), supportsOpacity: false)
@@ -472,7 +477,7 @@ struct GeneralSettingsPane: View {
     }
 }
 
-// MARK: - Menu Bar Layout Pane (Unified List: Running First, Clear 3-State Control)
+// MARK: - Menu Bar Layout Pane (Zero-Fault Button Segmented Control + Multi-Item Support)
 
 struct MenuBarLayoutPane: View {
     @ObservedObject var state: PreferencesViewState
@@ -483,7 +488,7 @@ struct MenuBarLayoutPane: View {
 
     @State private var searchText: String = ""
 
-    private struct UnifiedRowEntry: Identifiable {
+    fileprivate struct UnifiedRowEntry: Identifiable {
         let id: String
         let primaryBundleID: String
         let displayName: String
@@ -491,32 +496,31 @@ struct MenuBarLayoutPane: View {
         let isRunning: Bool
         let isSystemItem: Bool
         let appURL: URL?
-        let liveItem: MenuBarItemInfo?
+        let liveItems: [MenuBarItemInfo]
     }
 
-    private var unifiedEntries: [UnifiedRowEntry] {
+    private func computeUnifiedEntries() -> [UnifiedRowEntry] {
         var rows: [UnifiedRowEntry] = []
+        rows.reserveCapacity(allowedProvider.allowedApps.count + 8)
         var matchedWIDs = Set<CGWindowID>()
 
-        // 1. All apps from macOS "允许在菜单栏显示"
         for app in allowedProvider.allowedApps {
-            let live = scanner.allItems.first { item in
+            let matching = scanner.allItems.filter { item in
                 app.allBundleIDs.contains(item.bundleIdentifier)
             }
-            if let live { matchedWIDs.insert(live.windowID) }
+            for m in matching { matchedWIDs.insert(m.windowID) }
             rows.append(UnifiedRowEntry(
                 id: app.primaryBundleID,
                 primaryBundleID: app.primaryBundleID,
                 displayName: app.displayName,
                 icon: app.appIcon,
-                isRunning: app.isRunning || live != nil,
+                isRunning: app.isRunning || !matching.isEmpty,
                 isSystemItem: false,
                 appURL: app.appURL,
-                liveItem: live
+                liveItems: matching
             ))
         }
 
-        // 2. Optionally include macOS built-in system menu bar items (Wi-Fi, 电池, 蓝牙, 天气, 输入法...)
         if settings.showSystemItemsInLayout {
             for item in scanner.allItems where !matchedWIDs.contains(item.windowID) {
                 guard !item.ownerName.hasPrefix("系统/第三方菜单栏项") else { continue }
@@ -528,12 +532,11 @@ struct MenuBarLayoutPane: View {
                     isRunning: true,
                     isSystemItem: true,
                     appURL: nil,
-                    liveItem: item
+                    liveItems: [item]
                 ))
             }
         }
 
-        // Filter by search text
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             rows = rows.filter {
@@ -542,7 +545,6 @@ struct MenuBarLayoutPane: View {
             }
         }
 
-        // Sort: Running apps FIRST (with currently matched live icons at top), then localized name
         rows.sort { a, b in
             if a.isRunning != b.isRunning {
                 return a.isRunning && !b.isRunning
@@ -556,6 +558,7 @@ struct MenuBarLayoutPane: View {
     }
 
     var body: some View {
+        let entries = computeUnifiedEntries()
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 SectionHeaderRow(
@@ -567,9 +570,10 @@ struct MenuBarLayoutPane: View {
 
                 Button {
                     MenuBarHider.shared.toggleTemporaryReveal()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                         MenuBarScanner.shared.scanAsync { items in
-                            MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                            MenuBarCapturer.shared.captureItems(hidden, forceRefresh: true) {}
                         }
                     }
                 } label: {
@@ -580,7 +584,8 @@ struct MenuBarLayoutPane: View {
                     MenuBarCapturer.shared.clearCache()
                     MenuBarScanner.shared.resetCaches()
                     MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                        MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                        let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                        MenuBarCapturer.shared.captureItems(hidden, forceRefresh: true) {}
                     }
                 } label: {
                     Label("刷新图标", systemImage: "arrow.clockwise")
@@ -591,7 +596,6 @@ struct MenuBarLayoutPane: View {
             .padding(.horizontal, 24)
             .padding(.top, 22)
 
-            // Clear 3-mode legend
             HStack(spacing: 14) {
                 LegendItem(color: .green, title: "显示", desc: "保留在顶部菜单栏")
                 LegendItem(color: .purple, title: "聚合", desc: "收入悬浮聚合栏")
@@ -605,7 +609,7 @@ struct MenuBarLayoutPane: View {
             .padding(.horizontal, 24)
 
             HStack(spacing: 12) {
-                Text("共 \(unifiedEntries.count) 个程序（运行中已排在最前）")
+                Text("共 \(entries.count) 个程序（运行中已排在最前）")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
 
@@ -635,13 +639,13 @@ struct MenuBarLayoutPane: View {
             }
             .padding(.horizontal, 24)
 
-            List(unifiedEntries) { entry in
+            List(entries) { entry in
                 UnifiedAppLayoutRow(
                     primaryBundleID: entry.primaryBundleID,
                     displayName: entry.displayName,
                     icon: entry.icon,
                     isRunning: entry.isRunning,
-                    liveItem: entry.liveItem,
+                    liveItems: entry.liveItems,
                     state: state,
                     settings: settings
                 )
@@ -676,18 +680,26 @@ private struct UnifiedAppLayoutRow: View {
     let displayName: String
     let icon: NSImage
     let isRunning: Bool
-    let liveItem: MenuBarItemInfo?
+    let liveItems: [MenuBarItemInfo]
     @ObservedObject var state: PreferencesViewState
     @ObservedObject var settings: AppSettings
 
-    private var currentMode: MenuBarItemVisibility {
-        let isForever = settings.foreverHiddenIDs.contains(primaryBundleID)
-            || (liveItem.map { settings.foreverHiddenIDs.contains($0.stableIdentifier) } ?? false)
-        if isForever { return .foreverHidden }
-        if let item = liveItem {
-            return item.isAggregatedHidden ? .aggregated : .alwaysVisible
+    private var isMovingThisRow: Bool {
+        state.pendingModeByBundleID[primaryBundleID] != nil
+    }
+
+    private var effectiveMode: MenuBarItemVisibility {
+        if let pending = state.pendingModeByBundleID[primaryBundleID] {
+            return pending
         }
-        // For apps not currently showing a live menu bar icon, show the user's persisted preference!
+        let isForever = settings.foreverHiddenIDs.contains(primaryBundleID)
+            || (!liveItems.isEmpty && liveItems.allSatisfy { settings.foreverHiddenIDs.contains($0.stableIdentifier) })
+        if isForever { return .foreverHidden }
+        if !liveItems.isEmpty {
+            // If all live items are aggregated -> .aggregated; if any is visible -> .alwaysVisible
+            let allAggregated = liveItems.allSatisfy { $0.isAggregatedHidden }
+            return allAggregated ? .aggregated : .alwaysVisible
+        }
         return settings.savedLayoutMode(for: primaryBundleID) ?? .alwaysVisible
     }
 
@@ -718,7 +730,7 @@ private struct UnifiedAppLayoutRow: View {
                         .background(Color.green.opacity(0.12))
                         .clipShape(Capsule())
 
-                        if liveItem == nil {
+                        if liveItems.isEmpty {
                             Text("无菜单栏图标")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(.orange)
@@ -738,61 +750,110 @@ private struct UnifiedAppLayoutRow: View {
 
             Spacer()
 
-            Picker("", selection: Binding(
-                get: { currentMode },
-                set: { newMode in applyMode(newMode) }
-            )) {
-                Text("显示").tag(MenuBarItemVisibility.alwaysVisible)
-                Text("聚合").tag(MenuBarItemVisibility.aggregated)
-                Text("彻底隐藏").tag(MenuBarItemVisibility.foreverHidden)
+            if isMovingThisRow {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.75)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+
+            LayoutModeSegmentedControl(
+                selected: effectiveMode,
+                isDisabled: isMovingThisRow
+            ) { newMode in
+                applyMode(newMode)
+            }
             .frame(width: 196)
-            .disabled(state.isBusyMoving)
         }
         .padding(.vertical, 3)
     }
 
     private func applyMode(_ mode: MenuBarItemVisibility) {
-        // Persist immediately for BOTH running and non-running apps
-        settings.setLayoutMode(mode, for: primaryBundleID, stableIdentifier: liveItem?.stableIdentifier)
+        let stableIDs = liveItems.map { $0.stableIdentifier }
+        settings.setLayoutMode(mode, for: primaryBundleID, stableIdentifiers: stableIDs)
 
-        guard let item = liveItem else {
-            return
-        }
+        guard !liveItems.isEmpty else { return }
 
         switch mode {
         case .alwaysVisible:
-            if item.isAggregatedHidden {
-                state.isBusyMoving = true
-                MenuBarClicker.shared.moveItem(item, toVisible: true) {
-                    state.isBusyMoving = false
+            let targets = liveItems.filter { $0.isAggregatedHidden }
+            if !targets.isEmpty {
+                state.pendingModeByBundleID[primaryBundleID] = .alwaysVisible
+                MenuBarClicker.shared.moveItems(targets, toVisible: true) { _ in
+                    state.pendingModeByBundleID.removeValue(forKey: primaryBundleID)
                 }
             } else {
                 MenuBarScanner.shared.scanAsync()
             }
 
         case .aggregated:
-            if !item.isAggregatedHidden {
-                state.isBusyMoving = true
-                MenuBarClicker.shared.moveItem(item, toVisible: false) {
-                    state.isBusyMoving = false
+            let targets = liveItems.filter { !$0.isAggregatedHidden }
+            if !targets.isEmpty {
+                state.pendingModeByBundleID[primaryBundleID] = .aggregated
+                MenuBarClicker.shared.moveItems(targets, toVisible: false) { _ in
+                    state.pendingModeByBundleID.removeValue(forKey: primaryBundleID)
                 }
             } else {
                 MenuBarScanner.shared.scanAsync()
             }
 
         case .foreverHidden:
-            if !item.isAggregatedHidden {
-                state.isBusyMoving = true
-                MenuBarClicker.shared.moveItem(item, toVisible: false) {
-                    state.isBusyMoving = false
+            let targets = liveItems.filter { !$0.isAggregatedHidden }
+            if !targets.isEmpty {
+                state.pendingModeByBundleID[primaryBundleID] = .foreverHidden
+                MenuBarClicker.shared.moveItems(targets, toVisible: false) { _ in
+                    state.pendingModeByBundleID.removeValue(forKey: primaryBundleID)
                 }
             } else {
                 MenuBarScanner.shared.scanAsync()
             }
         }
+    }
+}
+
+/// Pure Button-driven 3-state segmented control.
+/// Eliminates SwiftUI `Picker(.segmented)` Binding view-update runtime faults (`Publishing changes from within view updates is not allowed`)!
+private struct LayoutModeSegmentedControl: View {
+    let selected: MenuBarItemVisibility
+    let isDisabled: Bool
+    let onSelect: (MenuBarItemVisibility) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            segmentButton(.alwaysVisible, title: "显示")
+            segmentButton(.aggregated, title: "聚合")
+            segmentButton(.foreverHidden, title: "彻底隐藏")
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
+        )
+        .opacity(isDisabled ? 0.68 : 1.0)
+        .allowsHitTesting(!isDisabled)
+    }
+
+    private func segmentButton(_ mode: MenuBarItemVisibility, title: String) -> some View {
+        let isSelected = (selected == mode)
+        return Button {
+            onSelect(mode)
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                .foregroundColor(isSelected ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .fill(isSelected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                        .shadow(color: isSelected ? Color.black.opacity(0.10) : .clear, radius: 1.5, y: 0.5)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

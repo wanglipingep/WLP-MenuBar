@@ -183,7 +183,7 @@ struct MenuBarItemInfo: Identifiable, Hashable {
     var capturedImage: NSImage?
     var appIcon: NSImage?
 
-    var id: String { stableIdentifier }
+    var id: String { "\(windowID)::\(stableIdentifier)" }
 
     var stableIdentifier: String {
         let titlePart = windowTitle.isEmpty ? "Item-0" : windowTitle
@@ -239,6 +239,9 @@ final class AppSettings: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private var isBootstrapping = true
+    private let ioQueue = DispatchQueue(label: "com.wlp.menubar.settings.io", qos: .utility)
+    private var pendingSaveWork: DispatchWorkItem?
+    private var cachedStatusIcon: NSImage?
 
     private let backupFileURL: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -267,7 +270,6 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
-            defaults.synchronize()
             applyLaunchAtLogin(launchAtLogin)
         }
     }
@@ -276,7 +278,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(triggerMode.rawValue, forKey: Keys.triggerMode)
-            saveSnapshot()
+            scheduleSaveSnapshot()
         }
     }
 
@@ -284,7 +286,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(autoHideDelay, forKey: Keys.autoHideDelay)
-            saveSnapshot()
+            scheduleSaveSnapshot()
         }
     }
 
@@ -292,7 +294,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(spacingPreset.rawValue, forKey: Keys.spacingPreset)
-            saveSnapshot()
+            scheduleSaveSnapshot()
             applyMenuBarSpacing(spacingPreset)
         }
     }
@@ -300,8 +302,9 @@ final class AppSettings: ObservableObject {
     @Published var iconStyle: MenuBarIconStyle {
         didSet {
             guard !isBootstrapping else { return }
+            cachedStatusIcon = nil
             defaults.set(iconStyle.rawValue, forKey: Keys.iconStyle)
-            saveSnapshot()
+            scheduleSaveSnapshot()
             NotificationCenter.default.post(name: .wlpStatusIconDidChange, object: nil)
         }
     }
@@ -309,12 +312,13 @@ final class AppSettings: ObservableObject {
     @Published var customIconData: Data? {
         didSet {
             guard !isBootstrapping else { return }
+            cachedStatusIcon = nil
             if let data = customIconData {
                 defaults.set(data, forKey: Keys.customIconData)
             } else {
                 defaults.removeObject(forKey: Keys.customIconData)
             }
-            defaults.synchronize()
+            scheduleSaveSnapshot()
             NotificationCenter.default.post(name: .wlpStatusIconDidChange, object: nil)
         }
     }
@@ -323,7 +327,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(panelLocked, forKey: Keys.panelLocked)
-            saveSnapshot()
+            scheduleSaveSnapshot()
         }
     }
 
@@ -331,7 +335,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(panelBackgroundStyle.rawValue, forKey: Keys.panelBackgroundStyle)
-            saveSnapshot()
+            scheduleSaveSnapshot()
             NotificationCenter.default.post(name: .wlpPanelStyleDidChange, object: nil)
         }
     }
@@ -342,7 +346,7 @@ final class AppSettings: ObservableObject {
             if let encoded = try? JSONEncoder().encode(customPanelColor) {
                 defaults.set(encoded, forKey: Keys.customPanelColor)
             }
-            saveSnapshot()
+            scheduleSaveSnapshot()
             NotificationCenter.default.post(name: .wlpPanelStyleDidChange, object: nil)
         }
     }
@@ -351,7 +355,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(customPanelOpacity, forKey: Keys.customPanelOpacity)
-            saveSnapshot()
+            scheduleSaveSnapshot()
             NotificationCenter.default.post(name: .wlpPanelStyleDidChange, object: nil)
         }
     }
@@ -360,7 +364,7 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(showSystemItemsInLayout, forKey: Keys.showSystemItemsInLayout)
-            saveSnapshot()
+            scheduleSaveSnapshot()
         }
     }
 
@@ -368,21 +372,19 @@ final class AppSettings: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(Array(foreverHiddenIDs), forKey: Keys.foreverHiddenIDs)
-            saveSnapshot()
+            scheduleSaveSnapshot()
         }
     }
 
-    /// Persistent desired layout mode per app bundleID (applies immediately if running, and on future launch if not running).
     @Published var itemLayoutModes: [String: MenuBarItemVisibility] {
         didSet {
             guard !isBootstrapping else { return }
             let rawDict = itemLayoutModes.mapValues { $0.rawValue }
             defaults.set(rawDict, forKey: Keys.itemLayoutModes)
-            saveSnapshot()
+            scheduleSaveSnapshot()
         }
     }
 
-    /// Live sampled background color of the user's top system menu bar.
     @Published var sampledMenuBarColor: CodableRGBA = .defaultDarkBlue
 
     let hoverDelaySeconds: TimeInterval = 0.5
@@ -461,18 +463,24 @@ final class AppSettings: ObservableObject {
         }
 
         self.isBootstrapping = false
-        saveSnapshot()
+        scheduleSaveSnapshot()
     }
 
-    func setLayoutMode(_ mode: MenuBarItemVisibility, for bundleID: String, stableIdentifier: String? = nil) {
-        itemLayoutModes[bundleID] = mode
+    func setLayoutMode(_ mode: MenuBarItemVisibility, for bundleID: String, stableIdentifiers: [String] = []) {
+        if itemLayoutModes[bundleID] != mode {
+            itemLayoutModes[bundleID] = mode
+        }
+        var updatedForever = foreverHiddenIDs
         switch mode {
         case .foreverHidden:
-            foreverHiddenIDs.insert(bundleID)
-            if let sid = stableIdentifier { foreverHiddenIDs.insert(sid) }
+            updatedForever.insert(bundleID)
+            for sid in stableIdentifiers { updatedForever.insert(sid) }
         case .alwaysVisible, .aggregated:
-            foreverHiddenIDs.remove(bundleID)
-            if let sid = stableIdentifier { foreverHiddenIDs.remove(sid) }
+            updatedForever.remove(bundleID)
+            for sid in stableIdentifiers { updatedForever.remove(sid) }
+        }
+        if updatedForever != foreverHiddenIDs {
+            foreverHiddenIDs = updatedForever
         }
     }
 
@@ -480,32 +488,32 @@ final class AppSettings: ObservableObject {
         itemLayoutModes[bundleID]
     }
 
-    func toggleForeverHidden(_ identifier: String) {
-        if foreverHiddenIDs.contains(identifier) {
-            foreverHiddenIDs.remove(identifier)
-        } else {
-            foreverHiddenIDs.insert(identifier)
-        }
-    }
-
     func statusIconImage() -> NSImage {
+        if let cached = cachedStatusIcon {
+            return cached
+        }
+        let result: NSImage
         if iconStyle == .custom, let data = customIconData, let img = NSImage(data: data) {
             let resized = NSImage(size: NSSize(width: 18, height: 18))
             resized.lockFocus()
             img.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18), from: .zero, operation: .sourceOver, fraction: 1.0)
             resized.unlockFocus()
             resized.isTemplate = false
-            return resized
+            result = resized
+        } else {
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            let img = NSImage(systemSymbolName: iconStyle.symbolName, accessibilityDescription: "WLP MenuBar")?
+                .withSymbolConfiguration(config) ?? NSImage(size: NSSize(width: 18, height: 18))
+            img.isTemplate = true
+            result = img
         }
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-        let img = NSImage(systemSymbolName: iconStyle.symbolName, accessibilityDescription: "WLP MenuBar")?
-            .withSymbolConfiguration(config) ?? NSImage(size: NSSize(width: 18, height: 18))
-        img.isTemplate = true
-        return img
+        cachedStatusIcon = result
+        return result
     }
 
-    private func saveSnapshot() {
-        defaults.synchronize()
+    /// Coalesces & writes settings snapshot asynchronously off the main thread (0ms UI blocking during slider drags or clicks).
+    private func scheduleSaveSnapshot() {
+        pendingSaveWork?.cancel()
         let snap = PersistedSettingsSnapshot(
             triggerMode: triggerMode.rawValue,
             autoHideDelay: autoHideDelay,
@@ -519,9 +527,20 @@ final class AppSettings: ObservableObject {
             foreverHiddenIDs: Array(foreverHiddenIDs),
             itemLayoutModes: itemLayoutModes.mapValues { $0.rawValue }
         )
-        if let data = try? JSONEncoder().encode(snap) {
-            try? data.write(to: backupFileURL, options: .atomic)
+        let url = backupFileURL
+        let work = DispatchWorkItem {
+            if let data = try? JSONEncoder().encode(snap) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
+        pendingSaveWork = work
+        ioQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    func flushNow() {
+        pendingSaveWork?.perform()
+        pendingSaveWork?.cancel()
+        pendingSaveWork = nil
     }
 
     private static func loadBackupSnapshot() -> PersistedSettingsSnapshot? {
@@ -542,7 +561,7 @@ final class AppSettings: ObservableObject {
                     try SMAppService.mainApp.unregister()
                 }
             } catch {
-                NSLog("[WLPMenuBar] Failed to update launchAtLogin: \(error)")
+                // Ignore duplicate registration state error
             }
         }
     }
@@ -580,9 +599,10 @@ final class AppSettings: ObservableObject {
             task.waitUntilExit()
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                MenuBarHider.shared.hideHiddenItems()
+                MenuBarHider.shared.hideHiddenItems(forceResnap: true)
                 MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                    MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+                    let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+                    MenuBarCapturer.shared.captureItems(hidden, forceRefresh: true) {}
                 }
             }
         }

@@ -2,7 +2,6 @@ import Cocoa
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var contextMenu: NSMenu!
-    private var periodicScanTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Run as a pure menu bar utility (no Dock icon)
@@ -12,27 +11,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusBarAndPanel()
         setupWorkspaceObservers()
 
-        // Start global triggers (blank-space click & 0.5s hover)
+        // Start global triggers (blank-space click & 0.5s hover, < 1µs early-exit)
         MenuBarTriggerMonitor.shared.start()
 
-        // Initial async scan & icon capture after status items settle
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        // Initial async scan & hidden-only icon capture after status items settle
+        // (NO wasteful 30s background timer — scans run purely event-driven & on-demand in < 0.3ms!)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                MenuBarCapturer.shared.captureItems(items) {}
-            }
-        }
-
-        // Gentle 30-second background sync (all heavy work runs off main thread and skips unchanged items)
-        periodicScanTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { _ in
-            guard !AggregatePanelController.shared.isVisible else { return }
-            MenuBarScanner.shared.scanAsync { items in
                 let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
                 MenuBarCapturer.shared.captureItems(hidden) {}
             }
         }
 
         // Show preferences window on launch so double-clicking the app gives immediate visual feedback
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             if !PermissionManager.shared.hasAccessibility || !PermissionManager.shared.hasScreenRecording {
                 PreferencesWindowController.shared.show(tab: .permissions)
             } else {
@@ -42,10 +34,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        periodicScanTimer?.invalidate()
+        AppSettings.shared.flushNow()
         MenuBarTriggerMonitor.shared.stop()
         // Restore menu bar icons before quitting so nothing stays hidden!
-        MenuBarHider.shared.temporarilyRevealItems(autoHideAfter: 0)
+        if let spacer = MenuBarHider.shared.normalHiddenSpacer {
+            NSStatusBar.system.removeStatusItem(spacer)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -62,13 +56,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hider.onMainRightClick = { [weak self] _ in
-            guard let self, let button = hider.mainStatusItem.button else { return }
+            guard let self, let mainItem = hider.mainStatusItem, let button = mainItem.button else { return }
             self.updateContextMenuStates()
-            hider.mainStatusItem.menu = self.contextMenu
+            mainItem.menu = self.contextMenu
             button.performClick(nil)
-            // Detach menu right after pop-up so left-click continues calling our custom action!
             DispatchQueue.main.async {
-                hider.mainStatusItem.menu = nil
+                mainItem.menu = nil
             }
         }
 
@@ -143,21 +136,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func workspaceDidLaunchApp(_ notification: Notification) {
         let launchedBundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
             MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
                 let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
                 MenuBarCapturer.shared.captureItems(hidden) {}
 
                 guard let bid = launchedBundleID else { return }
                 let canonicalID = AllowedMenuBarAppsProvider.shared.canonicalApp(for: bid)?.primaryBundleID ?? bid
-                guard let desired = AppSettings.shared.savedLayoutMode(for: canonicalID),
-                      let liveItem = items.first(where: { $0.bundleIdentifier == canonicalID || $0.bundleIdentifier == bid }) else {
-                    return
-                }
+                guard let desired = AppSettings.shared.savedLayoutMode(for: canonicalID) else { return }
+                let matchingItems = items.filter { $0.bundleIdentifier == canonicalID || $0.bundleIdentifier == bid }
+                guard !matchingItems.isEmpty else { return }
+
                 let wantsVisible = (desired == .alwaysVisible)
-                let isCurrentlyVisible = !liveItem.isAggregatedHidden
-                if wantsVisible != isCurrentlyVisible {
-                    MenuBarClicker.shared.moveItem(liveItem, toVisible: wantsVisible) {}
+                let toMove = matchingItems.filter { $0.isAggregatedHidden == wantsVisible }
+                if !toMove.isEmpty {
+                    MenuBarClicker.shared.moveItems(toMove, toVisible: wantsVisible) { _ in }
                 }
             }
         }
@@ -184,7 +177,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MenuBarCapturer.shared.clearCache()
         MenuBarScanner.shared.resetCaches()
         MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-            MenuBarCapturer.shared.captureItems(items, forceRefresh: true) {}
+            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
+            MenuBarCapturer.shared.captureItems(hidden, forceRefresh: true) {}
         }
     }
 

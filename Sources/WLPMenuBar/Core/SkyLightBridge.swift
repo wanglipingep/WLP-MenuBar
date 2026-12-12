@@ -2,7 +2,7 @@ import Cocoa
 import CoreGraphics
 import ApplicationServices
 
-/// Safe dynamic bridge to macOS SkyLight / CoreGraphics / Accessibility APIs used by iBar.
+/// Safe dynamic bridge to macOS SkyLight / CoreGraphics / Accessibility APIs.
 final class SkyLightBridge {
     static let shared = SkyLightBridge()
 
@@ -58,13 +58,47 @@ final class SkyLightBridge {
         var total: Int32 = 0
         guard getCount(cid, 0, &total) == 0, total > 0 else { return [] }
 
-        let cap = min(Int(total), 256)
+        let cap = min(Int(total), 384)
         var buffer = [UInt32](repeating: 0, count: cap)
         var outCount: Int32 = 0
         guard getList(cid, 0, Int32(cap), &buffer, &outCount) == 0, outCount > 0 else {
             return []
         }
         return Array(buffer.prefix(Int(outCount)))
+    }
+
+    /// Queries WindowServer descriptions ONLY for the given windowIDs (~20 windows instead of ~1,500 system windows).
+    func windowDescriptions(for windowIDs: [CGWindowID]) -> [CGWindowID: [String: Any]] {
+        guard !windowIDs.isEmpty else { return [:] }
+        var rawPtrs: [UnsafeRawPointer?] = windowIDs.map { UnsafeRawPointer(bitPattern: Int($0)) }
+        let cfArray = rawPtrs.withUnsafeMutableBufferPointer { buf -> CFArray? in
+            CFArrayCreate(kCFAllocatorDefault, buf.baseAddress, buf.count, nil)
+        }
+        guard let cfArray,
+              let list = CGWindowListCreateDescriptionFromArray(cfArray) as? [[String: Any]] else {
+            return [:]
+        }
+        var map: [CGWindowID: [String: Any]] = [:]
+        map.reserveCapacity(list.count)
+        for entry in list {
+            if let wid = entry[kCGWindowNumber as String] as? UInt32 {
+                map[wid] = entry
+            }
+        }
+        return map
+    }
+
+    func isWindowOnScreen(_ windowID: CGWindowID) -> Bool {
+        let map = windowDescriptions(for: [windowID])
+        return ((map[windowID]?[kCGWindowIsOnscreen as String] as? Int) ?? 0) == 1
+    }
+
+    func windowOwnerPID(_ windowID: CGWindowID) -> pid_t? {
+        let map = windowDescriptions(for: [windowID])
+        if let pid = map[windowID]?[kCGWindowOwnerPID as String] as? pid_t, pid > 0 {
+            return pid
+        }
+        return nil
     }
 
     func screenRect(for windowID: CGWindowID) -> CGRect? {
@@ -105,22 +139,43 @@ final class SkyLightBridge {
 }
 
 /// Centralized permission checker & prompt helper for Accessibility & Screen Recording.
+/// Caches granted state in memory to avoid repeated `TCCAccessRequest() IPC` overhead on hot paths.
 final class PermissionManager: ObservableObject {
     static let shared = PermissionManager()
 
-    @Published var hasAccessibility: Bool = false
-    @Published var hasScreenRecording: Bool = false
+    @Published private(set) var hasAccessibility: Bool = false
+    @Published private(set) var hasScreenRecording: Bool = false
 
+    private let cacheLock = NSLock()
+    private var cachedAX: Bool = false
+    private var cachedSC: Bool = false
     private var timer: Timer?
 
+    var fastHasAccessibility: Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedAX
+    }
+
+    var fastHasScreenRecording: Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedSC
+    }
+
     private init() {
-        refresh()
+        let ax = AXIsProcessTrusted()
+        let sc = Self.probeScreenRecordingAccess()
+        cachedAX = ax
+        cachedSC = sc
+        hasAccessibility = ax
+        hasScreenRecording = sc
         startPollingIfNeeded()
     }
 
     private func startPollingIfNeeded() {
         guard timer == nil else { return }
-        guard !hasAccessibility || !hasScreenRecording else { return }
+        guard !fastHasAccessibility || !fastHasScreenRecording else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refresh()
         }
@@ -129,12 +184,16 @@ final class PermissionManager: ObservableObject {
     func refresh() {
         DispatchQueue.global(qos: .utility).async {
             let ax = AXIsProcessTrusted()
-            let sc = Self.checkScreenRecordingAccess()
+            let sc = self.fastHasScreenRecording ? true : Self.probeScreenRecordingAccess()
+            self.cacheLock.lock()
+            self.cachedAX = ax
+            self.cachedSC = sc
+            self.cacheLock.unlock()
+
             DispatchQueue.main.async {
                 if self.hasAccessibility != ax { self.hasAccessibility = ax }
                 if self.hasScreenRecording != sc { self.hasScreenRecording = sc }
                 if ax && sc {
-                    // Stop polling completely once both permissions are granted!
                     self.timer?.invalidate()
                     self.timer = nil
                 } else {
@@ -144,9 +203,8 @@ final class PermissionManager: ObservableObject {
         }
     }
 
-    /// Checks Screen Recording permission using both CGPreflightScreenCaptureAccess() and iBar's live
-    /// CGWindowListCopyWindowInfo kCGWindowName probe (since CGPreflight caches per-process until relaunch).
-    static func checkScreenRecordingAccess() -> Bool {
+    /// Live probe for Screen Recording permission (called only until granted, never spammed on capture hot path).
+    static func probeScreenRecordingAccess() -> Bool {
         if CGPreflightScreenCaptureAccess() {
             return true
         }
@@ -157,10 +215,6 @@ final class PermissionManager: ObservableObject {
         for info in list {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID else { continue }
             guard let name = info[kCGWindowName as String] as? String, !name.isEmpty else { continue }
-            if let app = NSRunningApplication(processIdentifier: pid),
-               app.executableURL?.lastPathComponent == "Dock" {
-                continue
-            }
             if let owner = info[kCGWindowOwnerName as String] as? String,
                owner == "Window Server" || owner == "Dock" {
                 continue
