@@ -324,9 +324,16 @@ final class MenuBarScanner: ObservableObject {
                 continue
             }
             if let mFrame = ctx.mainCGFrame,
+               abs(rect.minY - mFrame.minY) < 8,
                abs(rect.minX - mFrame.minX) < 5,
-               abs(rect.width - mFrame.width) < 6,
-               abs(rect.minY - mFrame.minY) < 8 {
+               abs(rect.width - mFrame.width) < 6 {
+                screenMainRect = rect
+                continue
+            }
+            // Multi-monitor invariant: WLPMenuBarStatusItem sits immediately to the right of our 5000px spacer on EVERY display!
+            if let sp = screenSpacerRect,
+               abs(rect.minX - sp.maxX) <= 3.5,
+               rect.width >= 16 && rect.width <= 44 {
                 screenMainRect = rect
                 continue
             }
@@ -340,6 +347,28 @@ final class MenuBarScanner: ObservableObject {
             }
 
             screenRawWindows.append(RawWin(wid: wid, rect: rect, meta: meta, title: title))
+        }
+
+        // Second-pass detection for WLPMenuBarStatusItem on this display (in case spacer appeared AFTER main item in window list!)
+        if screenMainRect == nil, let sp = screenSpacerRect {
+            if let idx = screenRawWindows.firstIndex(where: { abs($0.rect.minX - sp.maxX) <= 3.5 && $0.rect.width >= 16 && $0.rect.width <= 44 }) {
+                screenMainRect = screenRawWindows[idx].rect
+                screenRawWindows.remove(at: idx)
+            }
+        }
+        // Fallback when spacer is temporarily collapsed: match WLP's saved Preferred Position on THIS screen!
+        if screenMainRect == nil {
+            let mainPos = UserDefaults.standard.integer(forKey: "NSStatusItem Preferred Position \(MenuBarHider.mainAutosaveName)")
+            if mainPos > 0 {
+                let expectedMaxX = screenCGMaxX - CGFloat(mainPos)
+                if let idx = screenRawWindows.firstIndex(where: {
+                    $0.rect.width >= 16 && $0.rect.width <= 44 &&
+                    (abs($0.rect.maxX - expectedMaxX) <= 12 || abs($0.rect.minX - (expectedMaxX - $0.rect.width)) <= 12)
+                }) {
+                    screenMainRect = screenRawWindows[idx].rect
+                    screenRawWindows.remove(at: idx)
+                }
+            }
         }
 
         let defaultSpacerWidth = screenSpacerRect?.width ?? spacerWidthByDisplay.first?.width ?? 0

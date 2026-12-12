@@ -20,7 +20,12 @@ final class MenuBarClicker {
 
     /// Clicks a menu bar item from the floating aggregation panel.
     func clickItem(_ item: MenuBarItemInfo, rightClick: Bool = false) {
-        let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first
+        let screens = NSScreen.screens
+        let primaryH = screens.first?.frame.height ?? 0
+        let screen = screens.first(where: { abs((primaryH - $0.frame.maxY) - item.frame.origin.y) <= 12 })
+            ?? NSScreen.screenWithMouse()
+            ?? NSScreen.main
+            ?? screens.first
         let screenMinX = screen?.frame.minX ?? 0
 
         let needsReveal = item.isAggregatedHidden || item.frame.maxX <= screenMinX + 4
@@ -55,8 +60,8 @@ final class MenuBarClicker {
         }
     }
 
-    /// Moves a menu bar item to either the Visible side (right of WLP icon) or Hidden/Aggregated side (left of WLP icon)
-    /// on the EXACT display that hosts `item.frame`, using iBar's macOS 26 CGEvent protocol.
+    /// Moves a menu bar item to either Display (right of WLP icon) or Aggregated (left of WLP icon)
+    /// on the EXACT display that hosts `item.frame`, matching iBar's hideIcon/showIcon CGEvent sequence.
     func moveItem(_ item: MenuBarItemInfo, toVisible: Bool, completion: @escaping () -> Void) {
         let screens = NSScreen.screens
         guard let primary = screens.first else {
@@ -64,7 +69,6 @@ final class MenuBarClicker {
             return
         }
         let primaryH = primary.frame.height
-        // Pick the EXACT screen matching item.frame.origin.y (fixes multi-monitor mismatch!)
         let screen = screens.first(where: { abs((primaryH - $0.frame.maxY) - item.frame.origin.y) <= 12 })
             ?? NSScreen.screenWithMouse()
             ?? NSScreen.main
@@ -74,62 +78,89 @@ final class MenuBarClicker {
         let screenFrame = screen.frame
         let screenMinX = screenFrame.minX
         let screenMaxX = screenFrame.maxX
+        let screenCGTop = primaryH - screenFrame.maxY
 
+        // Always temporarily remove the 5000px spacer during Cmd-drag so its giant width never blocks
+        // crossing the tiny 25px WLPMenuBarStatusItem; afterwards hideHiddenItems() recreates the spacer at mainPos + 1!
+        let didTemporarilyReveal = true
         MenuBarHider.shared.temporarilyRevealItems(autoHideAfter: 0)
 
         DispatchQueue.global(qos: .userInteractive).async {
             var sourceRect = item.frame
-            for _ in 0..<25 {
-                usleep(20_000)
-                if let r = SkyLightBridge.shared.screenRect(for: item.windowID),
-                   r.minX >= screenMinX - 2 && r.width > 0 {
-                    sourceRect = r
-                    break
+            if didTemporarilyReveal {
+                for _ in 0..<25 {
+                    usleep(20_000)
+                    if let r = SkyLightBridge.shared.screenRect(for: item.windowID),
+                       r.minX >= screenMinX - 2 && r.width > 0 {
+                        sourceRect = r
+                        break
+                    }
                 }
+                usleep(40_000)
+            } else if let fresh = SkyLightBridge.shared.screenRect(for: item.windowID), fresh.width > 0 {
+                sourceRect = fresh
             }
 
-            // Get WLP main status item exact CG rect on THIS SAME screen (off the main thread!)
+            // Locate WLPMenuBarStatusItem's EXACT CG rect on THIS SAME screen!
             let scanRes = MenuBarScanner.shared.scanSyncOnBackground(for: screenFrame)
-            let wlpRect = scanRes.dividerRect
+            var dividerRect = scanRes.dividerRect
+            // Sanity check: dividerRect MUST belong to this screen's Y band!
+            if let d = dividerRect, abs(d.origin.y - screenCGTop) > 14 {
+                dividerRect = nil
+            }
+            if dividerRect == nil {
+                // Compute directly from WLP's Preferred Position on this screen
+                let mainPos = UserDefaults.standard.integer(forKey: "NSStatusItem Preferred Position \(MenuBarHider.mainAutosaveName)")
+                let pos = mainPos > 0 ? CGFloat(mainPos) : 300
+                dividerRect = CGRect(x: screenMaxX - pos - 25, y: screenCGTop, width: 25, height: max(24, sourceRect.height))
+            }
 
-            guard let dividerRect = wlpRect else {
+            guard let wlpRect = dividerRect else {
                 DispatchQueue.main.async {
-                    if !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
+                    if didTemporarilyReveal && !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
                     completion()
                 }
                 return
             }
 
-            if toVisible && sourceRect.midX > dividerRect.maxX {
+            // Already on the requested side?
+            if toVisible && sourceRect.midX > wlpRect.maxX + 1 {
                 DispatchQueue.main.async {
-                    if !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
-                    completion()
+                    if didTemporarilyReveal && !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
+                    MenuBarScanner.shared.scanAsync { _ in completion() }
                 }
                 return
             }
-            if !toVisible && sourceRect.midX < dividerRect.minX {
+            if !toVisible && (sourceRect.maxX <= screenMinX + 4 || sourceRect.midX < wlpRect.minX - 1) {
                 DispatchQueue.main.async {
-                    if !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
-                    completion()
+                    if didTemporarilyReveal && !wasRevealed { MenuBarHider.shared.hideHiddenItems() }
+                    MenuBarScanner.shared.scanAsync { _ in completion() }
                 }
                 return
             }
 
             let startPt = CGPoint(x: sourceRect.midX, y: sourceRect.midY)
+            // Target clearly past WLP icon so macOS commits the new order across the divider
             let endX: CGFloat
             if toVisible {
-                endX = min(screenMaxX - 180, dividerRect.maxX + max(24, sourceRect.width * 0.7))
+                endX = min(screenMaxX - 180, wlpRect.maxX + max(26, sourceRect.width * 0.85))
             } else {
-                endX = max(screenMinX + 40, dividerRect.minX - max(26, sourceRect.width * 0.7))
+                endX = max(screenMinX + 36, wlpRect.minX - max(28, sourceRect.width * 0.85))
             }
-            let endPt = CGPoint(x: endX, y: dividerRect.midY)
+            let endPt = CGPoint(x: endX, y: wlpRect.midY)
 
             let savedCursor = CGEvent(source: nil)?.location
-            self.performSessionCommandDrag(
+            NSLog("[WLPMenuBar] moveItem wid=%u owner=%@ toVisible=%d start=(%.1f,%.1f) end=(%.1f,%.1f) wlp=(%.1f,%.1f,%.1f)",
+                  item.windowID, item.ownerName, toVisible ? 1 : 0,
+                  startPt.x, startPt.y, endPt.x, endPt.y, wlpRect.minX, wlpRect.minY, wlpRect.width)
+
+            self.performIBarCommandDrag(
                 from: startPt,
                 to: endPt,
                 windowID: item.windowID,
-                dividerRect: dividerRect,
+                ownerPID: item.ownerPID,
+                dividerRect: wlpRect,
+                screenMinX: screenMinX,
                 toVisible: toVisible
             )
 
@@ -139,10 +170,11 @@ final class MenuBarClicker {
             }
 
             DispatchQueue.main.async {
+                // ALWAYS re-snap spacer right next to WLPMenuBarStatusItem (mainPos + 1) unless user had manually revealed!
                 if !wasRevealed {
                     MenuBarHider.shared.hideHiddenItems()
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     MenuBarScanner.shared.scanAsync { items in
                         MenuBarCapturer.shared.captureItems(items) {}
                         completion()
@@ -152,7 +184,7 @@ final class MenuBarClicker {
         }
     }
 
-    // MARK: - Low-level CGEvent helpers
+    // MARK: - Low-level CGEvent helpers (exact iBar 3.0.0 protocol)
 
     private func postMenuBarClick(at point: CGPoint, windowID: CGWindowID, rightClick: Bool) {
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
@@ -187,92 +219,94 @@ final class MenuBarClicker {
         }
     }
 
-    /// Mirrors iBar's SettingsViewController showIconWithWindowID / moveIconWithWindowID2:
-    /// Posts Cmd + LeftMouseDown / LeftMouseDragged / LeftMouseUp to cgSessionEventTap + ControlCenter PID
-    /// with kFieldWindowNumber (51) set, verifying the window actually crossed the divider before releasing.
-    private func performSessionCommandDrag(
+    /// Exact iBar 3.0.0 `hideIconWithWindowID:ofPID:` / `showIconWithWindowID:ofPID:` drag sequence:
+    /// 1. Create `down`, `drag`, `up` with `.maskCommand` + `kFieldWindowNumber (51) = wid` (NO synthetic keyboard keyDown!).
+    /// 2. Post `down` + `drag` to `.cgSessionEventTap`.
+    /// 3. Poll in a loop posting `down`/`drag` via `postToPid` to BOTH ControlCenter AND the app's PID until the window rect actually moves across `dividerRect`.
+    /// 4. Post `up` to `.cgSessionEventTap` + `postToPid`, then clear flags.
+    private func performIBarCommandDrag(
         from start: CGPoint,
         to end: CGPoint,
         windowID: CGWindowID,
+        ownerPID: pid_t,
         dividerRect: CGRect,
+        screenMinX: CGFloat,
         toVisible: Bool
     ) {
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
         let ccPID = controlCenterPID
 
-        // 1. Warp cursor to icon center first so macOS hit-tests the exact menu bar item
-        CGWarpMouseCursorPosition(start)
-        usleep(25_000)
-
-        // 2. Press Command key down explicitly (required on macOS 26 for ControlCenter status item drag)
-        if let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true) {
-            cmdDown.flags = .maskCommand
-            cmdDown.post(tap: .cgSessionEventTap)
-            usleep(25_000)
+        guard let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
+              let dragEnd = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: end, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) else {
+            return
         }
 
-        // 3. Cmd + LeftMouseDown at start
-        if let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
-            down.flags = .maskCommand
-            down.setIntegerValueField(kFieldWindowNumber, value: Int64(windowID))
-            down.setIntegerValueField(kFieldWindowUnderPointer, value: Int64(windowID))
-            down.setIntegerValueField(kFieldWindowUnderPointerCanHandle, value: Int64(windowID))
-            down.post(tap: .cgSessionEventTap)
-            usleep(45_000)
+        for ev in [down, dragEnd, up] {
+            ev.flags = .maskCommand
+            ev.setIntegerValueField(kFieldWindowNumber, value: Int64(windowID))
+            ev.setIntegerValueField(kFieldWindowUnderPointer, value: Int64(windowID))
+            ev.setIntegerValueField(kFieldWindowUnderPointerCanHandle, value: Int64(windowID))
         }
 
-        // 4. Smooth Cmd + LeftMouseDragged across divider
-        let steps = 12
+        // Initial session-level Cmd + Down and stepped Cmd + Drag
+        down.post(tap: .cgSessionEventTap)
+        usleep(35_000)
+
+        let steps = 8
         for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
-            let pt = CGPoint(
-                x: start.x + (end.x - start.x) * t,
-                y: start.y + (end.y - start.y) * t
-            )
-            if let drag = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
-                drag.flags = .maskCommand
-                drag.setIntegerValueField(kFieldWindowNumber, value: Int64(windowID))
-                drag.post(tap: .cgSessionEventTap)
-                if let ccPID {
-                    drag.postToPid(ccPID)
-                }
+            let pt = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            if let stepDrag = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                stepDrag.flags = .maskCommand
+                stepDrag.setIntegerValueField(kFieldWindowNumber, value: Int64(windowID))
+                stepDrag.post(tap: .cgSessionEventTap)
+                if let ccPID { stepDrag.postToPid(ccPID) }
+                if ownerPID > 0 && ownerPID != ccPID { stepDrag.postToPid(ownerPID) }
             }
-            usleep(16_000)
+            usleep(18_000)
         }
 
-        // 5. Hold at destination briefly and nudge if ControlCenter hasn't shifted the item yet
-        for attempt in 0..<8 {
+        // iBar-style retry loop: wait & reinforce via postToPid until SkyLight reports window crossed the divider!
+        var moved = false
+        for attempt in 0..<14 {
             if let current = SkyLightBridge.shared.screenRect(for: windowID) {
-                let crossed = toVisible ? (current.midX > dividerRect.midX) : (current.midX < dividerRect.midX)
-                if crossed { break }
-            }
-            let nudgeX = end.x + (toVisible ? CGFloat(attempt * 6) : -CGFloat(attempt * 6))
-            let nudgePt = CGPoint(x: nudgeX, y: end.y)
-            if let drag = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: nudgePt, mouseButton: .left) {
-                drag.flags = .maskCommand
-                drag.setIntegerValueField(kFieldWindowNumber, value: Int64(windowID))
-                drag.post(tap: .cgSessionEventTap)
-                if let ccPID {
-                    drag.postToPid(ccPID)
+                let crossed = toVisible
+                    ? (current.midX > dividerRect.midX && current.minX >= screenMinX - 2)
+                    : (current.maxX <= screenMinX + 4 || current.midX < dividerRect.midX)
+                if crossed {
+                    moved = true
+                    break
                 }
             }
-            usleep(25_000)
-        }
-
-        // 6. Release LeftMouseUp + Command key up
-        if let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
-            up.flags = .maskCommand
-            up.setIntegerValueField(kFieldWindowNumber, value: Int64(windowID))
-            up.post(tap: .cgSessionEventTap)
-            if let ccPID {
-                up.postToPid(ccPID)
+            // Reinforce Cmd+Down -> Cmd+Drag directly to ControlCenter & owner PID (exact iBar 0x10004bab5 loop)
+            if attempt == 0 || attempt == 5 || attempt == 10 {
+                if let ccPID { down.postToPid(ccPID) }
+                if ownerPID > 0 && ownerPID != ccPID { down.postToPid(ownerPID) }
+                usleep(20_000)
             }
-            usleep(30_000)
+            let nudgeX = end.x + (toVisible ? CGFloat(attempt * 4) : -CGFloat(attempt * 4))
+            dragEnd.location = CGPoint(x: nudgeX, y: end.y)
+            dragEnd.post(tap: .cgSessionEventTap)
+            if let ccPID { dragEnd.postToPid(ccPID) }
+            if ownerPID > 0 && ownerPID != ccPID { dragEnd.postToPid(ownerPID) }
+            usleep(28_000)
         }
 
-        if let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false) {
-            cmdUp.flags = []
-            cmdUp.post(tap: .cgSessionEventTap)
+        // Release at destination
+        up.location = dragEnd.location
+        up.post(tap: .cgSessionEventTap)
+        if let ccPID { up.postToPid(ccPID) }
+        if ownerPID > 0 && ownerPID != ccPID { up.postToPid(ownerPID) }
+
+        // Clear Command modifier flags on events
+        down.flags = []
+        dragEnd.flags = []
+        up.flags = []
+
+        if let after = SkyLightBridge.shared.screenRect(for: windowID) {
+            NSLog("[WLPMenuBar] moveItem done wid=%u moved=%d after=(%.1f,%.1f,%.1f)",
+                  windowID, moved ? 1 : 0, after.minX, after.minY, after.width)
         }
     }
 }

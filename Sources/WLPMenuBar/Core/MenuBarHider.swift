@@ -1,7 +1,9 @@
 import Cocoa
 
-/// Manages WLP MenuBar's visible status icon and the invisible wide spacer NSStatusItem
-/// that pushes icons to the left of the divider off-screen (identical to iBar's macOS <= 26 architecture).
+/// Manages WLP MenuBar's visible status icon and the invisible wide spacer NSStatusItem.
+/// Matches iBar's exact `newHideAllIconAfter:` behavior: recreates the 5000px spacer right at
+/// `mainPos + 1` whenever hiding so there is NEVER a drift gap between the visible WLP icon
+/// and the hidden spacer!
 final class MenuBarHider: NSObject {
     static let shared = MenuBarHider()
 
@@ -15,6 +17,7 @@ final class MenuBarHider: NSObject {
 
     private(set) var isTemporarilyRevealed: Bool = false
     private var autoHideTimer: Timer?
+    private var resnapWorkItem: DispatchWorkItem?
 
     var onMainLeftClick: (() -> Void)?
     var onMainRightClick: ((NSEvent) -> Void)?
@@ -27,14 +30,11 @@ final class MenuBarHider: NSObject {
     func setup() {
         let defaults = UserDefaults.standard
         let mainPosKey = "NSStatusItem Preferred Position \(Self.mainAutosaveName)"
-        let spacerPosKey = "NSStatusItem Preferred Position \(Self.spacerAutosaveName)"
 
         if defaults.object(forKey: mainPosKey) == nil {
             defaults.set(220, forKey: mainPosKey)
+            defaults.synchronize()
         }
-        let mainPos = defaults.integer(forKey: mainPosKey)
-        defaults.set(max(mainPos, 100), forKey: spacerPosKey)
-        defaults.synchronize()
 
         // 1. Create the main visible WLP MenuBar icon
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -50,8 +50,18 @@ final class MenuBarHider: NSObject {
         }
         mainStatusItem = item
 
-        // 2. Create the hidden spacer item immediately to the left of mainStatusItem
-        createSpacerItem(hidden: true)
+        // Observe when user Cmd-drags WLPMenuBarStatusItem so spacer automatically re-snaps to its left edge
+        if let mainWin = item.button?.window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleMainStatusWindowDidMove),
+                name: NSWindow.didMoveNotification,
+                object: mainWin
+            )
+        }
+
+        // 2. Create the hidden spacer snapped immediately to the left of mainStatusItem
+        recreateSpacerAtMainLeftEdge()
 
         NotificationCenter.default.addObserver(
             self,
@@ -65,17 +75,39 @@ final class MenuBarHider: NSObject {
         mainStatusItem?.button?.image = AppSettings.shared.statusIconImage()
     }
 
-    private func createSpacerItem(hidden: Bool) {
+    @objc private func handleMainStatusWindowDidMove() {
+        guard !isTemporarilyRevealed else { return }
+        resnapWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isTemporarilyRevealed else { return }
+            self.recreateSpacerAtMainLeftEdge()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                MenuBarScanner.shared.scanAsync()
+            }
+        }
+        resnapWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    /// Removes and recreates `normalHiddenSpacer` with `Preferred Position = mainPos + 1`
+    /// so macOS NSStatusBar ALWAYS snaps it directly against the left edge of `mainStatusItem` (zero gap!).
+    private func recreateSpacerAtMainLeftEdge() {
         if let existing = normalHiddenSpacer {
             NSStatusBar.system.removeStatusItem(existing)
             normalHiddenSpacer = nil
         }
 
-        syncSpacerPreferredPosition()
+        let defaults = UserDefaults.standard
+        let mainPosKey = "NSStatusItem Preferred Position \(Self.mainAutosaveName)"
+        let spacerPosKey = "NSStatusItem Preferred Position \(Self.spacerAutosaveName)"
+        let mainPos = defaults.integer(forKey: mainPosKey)
+        let targetSpacerPos = max(mainPos + 1, 50)
+        defaults.set(targetSpacerPos, forKey: spacerPosKey)
+        defaults.synchronize()
 
-        let spacer = NSStatusBar.system.statusItem(withLength: hidden ? spacerHiddenLength : 0)
+        let spacer = NSStatusBar.system.statusItem(withLength: spacerHiddenLength)
         spacer.autosaveName = Self.spacerAutosaveName
-        spacer.isVisible = hidden
+        spacer.isVisible = true
         if let button = spacer.button {
             button.title = ""
             button.image = nil
@@ -84,32 +116,14 @@ final class MenuBarHider: NSObject {
         normalHiddenSpacer = spacer
     }
 
-    /// Ensures the spacer's Preferred Position is synced right next to (left of) mainStatusItem.
-    private func syncSpacerPreferredPosition() {
-        let defaults = UserDefaults.standard
-        let mainPosKey = "NSStatusItem Preferred Position \(Self.mainAutosaveName)"
-        let spacerPosKey = "NSStatusItem Preferred Position \(Self.spacerAutosaveName)"
-        let mainPos = defaults.integer(forKey: mainPosKey)
-        if mainPos > 0 {
-            // In macOS NSStatusBar, larger Preferred Position = further LEFT from right edge.
-            // Setting spacer position slightly >= mainPos places it immediately to the left of mainStatusItem.
-            defaults.set(mainPos + 1, forKey: spacerPosKey)
-            defaults.synchronize()
-        }
-    }
-
     func hideHiddenItems() {
         autoHideTimer?.invalidate()
         autoHideTimer = nil
+        resnapWorkItem?.cancel()
         isTemporarilyRevealed = false
 
-        syncSpacerPreferredPosition()
-        if let spacer = normalHiddenSpacer {
-            spacer.length = spacerHiddenLength
-            spacer.isVisible = true
-        } else {
-            createSpacerItem(hidden: true)
-        }
+        // Always recreate spacer snapped right to mainPos + 1 (exact iBar newHideAllIconAfter: fix!)
+        recreateSpacerAtMainLeftEdge()
         onHidingStateChanged?()
     }
 
@@ -117,11 +131,12 @@ final class MenuBarHider: NSObject {
     func temporarilyRevealItems(autoHideAfter seconds: TimeInterval? = nil) {
         autoHideTimer?.invalidate()
         autoHideTimer = nil
+        resnapWorkItem?.cancel()
         isTemporarilyRevealed = true
 
-        if let spacer = normalHiddenSpacer {
-            spacer.length = 0
-            spacer.isVisible = false
+        if let existing = normalHiddenSpacer {
+            NSStatusBar.system.removeStatusItem(existing)
+            normalHiddenSpacer = nil
         }
         onHidingStateChanged?()
 
@@ -151,13 +166,11 @@ final class MenuBarHider: NSObject {
         }
     }
 
-    /// Screen frame of WLP's main status item in AppKit coordinates (bottom-left origin).
     var mainStatusItemScreenFrame: NSRect? {
         guard let window = mainStatusItem?.button?.window else { return nil }
         return window.frame
     }
 
-    /// Screen frame of WLP's main status item in Quartz CG coordinates (top-left origin of primary display).
     var mainStatusItemCGFrame: CGRect? {
         guard let nsFrame = mainStatusItemScreenFrame,
               let primaryScreen = NSScreen.screens.first else {
