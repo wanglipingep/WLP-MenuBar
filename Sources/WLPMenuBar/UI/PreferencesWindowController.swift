@@ -45,7 +45,8 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
                 settings: AppSettings.shared,
                 scanner: MenuBarScanner.shared,
                 allowedProvider: AllowedMenuBarAppsProvider.shared,
-                permissions: PermissionManager.shared
+                permissions: PermissionManager.shared,
+                updater: UpdateManager.shared
             )
             let hosting = NSHostingController(rootView: rootView)
             hosting.sizingOptions = []
@@ -87,6 +88,7 @@ struct PreferencesRootView: View {
     @ObservedObject var scanner: MenuBarScanner
     @ObservedObject var allowedProvider: AllowedMenuBarAppsProvider
     @ObservedObject var permissions: PermissionManager
+    @ObservedObject var updater: UpdateManager
 
     var body: some View {
         HStack(spacing: 0) {
@@ -116,6 +118,9 @@ struct PreferencesRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 740, minHeight: 520)
+        .sheet(isPresented: $updater.isModalPresented) {
+            UpdateModalView(updater: updater)
+        }
     }
 
     private var sidebar: some View {
@@ -137,7 +142,30 @@ struct PreferencesRootView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .padding(.top, 2)
-                .padding(.bottom, 20)
+
+            if let update = updater.availableUpdate {
+                Button {
+                    updater.isModalPresented = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("v\(update.version)")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundColor(Color(red: 0.94, green: 0.36, blue: 0.42))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.red.opacity(0.12)))
+                    .overlay(Capsule().strokeBorder(Color.red.opacity(0.36), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+                .help("发现新版本 v\(update.version)，点击查看更新日志并升级")
+            } else {
+                Spacer().frame(height: 20)
+            }
 
             VStack(spacing: 6) {
                 ForEach(PreferencesTab.allCases) { tab in
@@ -159,6 +187,31 @@ struct PreferencesRootView: View {
             .padding(.horizontal, 12)
 
             Spacer()
+
+            Button {
+                if updater.hasUpdateAvailable {
+                    updater.isModalPresented = true
+                } else {
+                    updater.checkForUpdates(userInitiated: true)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if case .checking = updater.phase {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: updater.hasUpdateAvailable ? "arrow.up.circle.fill" : "arrow.triangle.2.circlepath")
+                    }
+                    Text(updater.hasUpdateAvailable ? "更新至 v\(updater.availableUpdate?.version ?? "")" : "检查更新")
+                }
+                .font(.system(size: 12, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            .tint(updater.hasUpdateAvailable ? Color(red: 0.94, green: 0.36, blue: 0.42) : .secondary)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
 
             Button {
                 AggregatePanelController.shared.toggle()

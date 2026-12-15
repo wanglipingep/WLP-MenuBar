@@ -129,5 +129,22 @@ fi
 echo "🔍 Verifying DMG integrity..."
 hdiutil verify "$FINAL_DMG"
 
-echo "✅ DMG installer ready:"
-ls -lh "$FINAL_DMG"
+# 7. Generate official update manifest (build/latest.json) for wanglp.cn:8081/wlp-menubar/latest.json
+BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PROJECT_DIR/Resources/Info.plist")"
+SHA256_HEX="$(shasum -a 256 "$FINAL_DMG" | awk '{print $1}')"
+RELEASE_DATE="$(date +%Y-%m-%d)"
+MANIFEST_PATH="$BUILD_DIR/latest.json"
+cat > "$MANIFEST_PATH" <<JSON
+{
+  "version": "$VERSION",
+  "build": $BUILD_NUM,
+  "releaseDate": "$RELEASE_DATE",
+  "downloadURL": "https://wanglp.cn:8081/wlp-menubar/download/WLP-MenuBar-$VERSION.dmg",
+  "pageURL": "https://wanglp.cn:8081/wlp-menubar/",
+  "sha256": "$SHA256_HEX",
+  "notes": "新增内置双源自动更新系统：优先从官网主源检测与下载更新，遇到网络异常、HTTP 错误或校验失败时自动切换至 GitHub Releases 备用源。\n支持下载进度实时显示、SHA-256 完整性校验、一键静默挂载 DMG 原子替换并自动重启升级。\n新增「发现新版本」更新弹窗（支持 Markdown 更新日志渲染、来源标签与失败重试）、设置侧边栏更新徽章及菜单栏右键「检查更新」入口。"
+}
+JSON
+
+echo "✅ DMG installer & update manifest ready:"
+ls -lh "$FINAL_DMG" "$MANIFEST_PATH"

@@ -130,7 +130,7 @@
 
 ## 📦 下载与安装
 
-1. 前往 [**GitHub Releases 页面**](https://github.com/wanglipingep/WLP-MenuBar/releases/latest) 下载最新的 `WLP-MenuBar-1.2.0.dmg`。
+1. 前往 [**GitHub Releases 页面**](https://github.com/wanglipingep/WLP-MenuBar/releases/latest) 下载最新的 `WLP-MenuBar-1.2.1.dmg`。
 2. 双击打开 DMG，将左侧 **`WLP MenuBar.app`** 拖入右侧 **`Applications（应用程序）`** 文件夹（覆盖升级自动保留所有配置）。
 3. 在「应用程序」或聚焦搜索（Spotlight）中打开 **WLP MenuBar**。
 4. 首次运行按「权限设置」页引导开启两项系统权限即可完整体验：
@@ -156,12 +156,13 @@ cd WLP-MenuBar
 ./scripts/package_dmg.sh
 ```
 
-打包产物位于 `build/WLP-MenuBar-1.2.0.dmg`。
+打包产物位于 `build/WLP-MenuBar-1.2.1.dmg`（并同步生成官网更新清单 `build/latest.json`）。
 
 ---
 
 ## 📝 更新日志（Changelog）
 
+- **v1.2.1**（2026-12-15）：新增内置**双源自动更新系统**（官网主源 `wanglp.cn:8081` 优先，异常自动切换 GitHub Releases 备用源），支持下载进度显示、SHA-256 完整性校验、一键静默挂载 DMG 替换升级与自动重启；新增更新弹窗（含 Markdown 更新日志与错误重试）、侧边栏 `↑ vX.Y.Z` 徽章与右键菜单「检查更新」入口。
 - **v1.2.0**（2026-12-13）：彻底修复 macOS 26 及 MacBook Pro 刘海屏「显示 ↔ 聚合」切换问题；新增直连 `CGWindowID` 两阶段移动引擎与串行互斥，兼容宽图标应用；静默待机 CPU 降至 **0.0%**，常驻内存由 ~214 MB 降至 **~112 MB**。
 - **v1.1.1**（2026-12-12）：修复「显示 ↔ 聚合」切换偶发无效与多显示器定位偏移；采用与 ControlCenter 一致的事件序列提升第三方应用重排稳定性。
 - **v1.1.0**（2026-12-12）：全异步后台扫描引擎移出主线程，鼠标移动零 IPC 阻塞，悬浮聚合栏 0ms 瞬开；修复双屏屏外图标识别问题。

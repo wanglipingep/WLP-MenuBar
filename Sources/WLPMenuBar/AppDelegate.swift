@@ -31,6 +31,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 PreferencesWindowController.shared.show(tab: .general)
             }
         }
+
+        // Silent background update check (official primary source -> GitHub fallback, 6h throttle)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            UpdateManager.shared.checkForUpdatesQuietlyIfNeeded()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -103,6 +108,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permItem.target = self
         menu.addItem(permItem)
 
+        let updateItem = NSMenuItem(title: "检查更新...", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        updateItem.tag = 102
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "退出 WLP MenuBar", action: #selector(menuQuit), keyEquivalent: "q")
@@ -117,6 +127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             revealItem.title = MenuBarHider.shared.isTemporarilyRevealed
                 ? "立即隐藏折叠区域图标"
                 : "临时展开所有隐藏图标"
+        }
+        if let updateItem = contextMenu.item(withTag: 102) {
+            if let update = UpdateManager.shared.availableUpdate {
+                updateItem.title = "发现新版本 v\(update.version)..."
+            } else {
+                updateItem.title = "检查更新..."
+            }
         }
     }
 
@@ -192,6 +209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuOpenPermissions() {
         PreferencesWindowController.shared.show(tab: .permissions)
+    }
+
+    @objc private func menuCheckForUpdates() {
+        PreferencesWindowController.shared.show(tab: .general)
+        if UpdateManager.shared.hasUpdateAvailable {
+            UpdateManager.shared.isModalPresented = true
+        } else {
+            UpdateManager.shared.checkForUpdates(userInitiated: true)
+        }
     }
 
     @objc private func menuQuit() {
