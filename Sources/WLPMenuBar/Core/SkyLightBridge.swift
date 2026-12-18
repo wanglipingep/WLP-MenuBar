@@ -143,13 +143,28 @@ final class SkyLightBridge {
 final class PermissionManager: ObservableObject {
     static let shared = PermissionManager()
 
+    /// macOS 27.3+ splits legacy Accessibility into "System & App Protection Override"
+    /// (系统与 App 保护覆盖) with per-app vs. full-Mac control scopes.
+    static var isSystemProtectionOverrideOS: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        )
+    }
+
+    static var resetAccessibilityCommand: String {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.wlp.menubar"
+        return "tccutil reset Accessibility \(bundleID)"
+    }
+
     @Published private(set) var hasAccessibility: Bool = false
     @Published private(set) var hasScreenRecording: Bool = false
+    @Published private(set) var didPromptAccessibility: Bool = false
 
     private let cacheLock = NSLock()
     private var cachedAX: Bool = false
     private var cachedSC: Bool = false
     private var timer: Timer?
+    private var observers: [NSObjectProtocol] = []
 
     var fastHasAccessibility: Bool {
         cacheLock.lock()
@@ -170,13 +185,44 @@ final class PermissionManager: ObservableObject {
         cachedSC = sc
         hasAccessibility = ax
         hasScreenRecording = sc
+        installObservers()
         startPollingIfNeeded()
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    private func installObservers() {
+        let activeObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.fastHasAccessibility || !self.fastHasScreenRecording else { return }
+            self.refresh()
+        }
+        observers.append(activeObs)
+
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleAccessibilityChanged(_:)),
+            name: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil
+        )
+    }
+
+    @objc private func handleAccessibilityChanged(_ note: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.refresh()
+        }
     }
 
     private func startPollingIfNeeded() {
         guard timer == nil else { return }
         guard !fastHasAccessibility || !fastHasScreenRecording else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.refresh()
         }
     }
@@ -224,9 +270,39 @@ final class PermissionManager: ObservableObject {
         return false
     }
 
+    /// Requests Accessibility / System & App Protection Override permission.
+    /// On macOS 27.3+, avoids immediately opening System Settings on the first click so the
+    /// native system prompt (where the user picks "Bypass System Protections / Control entire Mac")
+    /// is not buried behind System Settings.
     func requestAccessibility() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
+        let trusted = AXIsProcessTrustedWithOptions(opts)
+        if trusted {
+            refresh()
+            return
+        }
+
+        if Self.isSystemProtectionOverrideOS {
+            if didPromptAccessibility {
+                openAccessibilitySettings()
+            } else {
+                DispatchQueue.main.async {
+                    self.didPromptAccessibility = true
+                }
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.didPromptAccessibility = true
+            }
+            // Brief delay so the native macOS prompt appears before System Settings takes focus.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, !AXIsProcessTrusted() else { return }
+                self.openAccessibilitySettings()
+            }
+        }
+    }
+
+    func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -234,8 +310,10 @@ final class PermissionManager: ObservableObject {
 
     func requestScreenRecording() {
         _ = CGRequestScreenCaptureAccess()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
         }
     }
 }

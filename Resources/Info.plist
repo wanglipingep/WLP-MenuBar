@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.1</string>
+    <string>1.2.2</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
@@ -34,5 +34,9 @@
     <string>NSApplication</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>WLP MenuBar 需要屏幕录制权限以在聚合模式下截取并展示隐藏的菜单栏图标。</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>WLP MenuBar 需要辅助功能（macOS 27.3+ 为「系统与 App 保护覆盖」→「控制整台 Mac 和所有 App」）权限，以识别菜单栏图标归属、移动图标位置并触发原生左/右键菜单。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>WLP MenuBar 需要与系统菜单栏及第三方应用交互，以完成图标聚合展示与原生点击回放。</string>
 </dict>
 </plist>

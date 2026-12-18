@@ -914,6 +914,10 @@ private struct LayoutModeSegmentedControl: View {
 
 struct PermissionsPane: View {
     @ObservedObject var permissions: PermissionManager
+    @State private var copiedResetCmd = false
+    @State private var show27Guide = PermissionManager.isSystemProtectionOverrideOS
+
+    private var isOS27_3: Bool { PermissionManager.isSystemProtectionOverrideOS }
 
     var body: some View {
         ScrollView {
@@ -941,13 +945,77 @@ struct PermissionsPane: View {
                         Divider()
 
                         PermissionRow(
-                            title: "辅助功能权限",
-                            subtitle: "用于识别菜单栏图标所属应用、检测菜单栏空白区域及模拟点击/移动图标",
-                            granted: permissions.hasAccessibility
+                            title: isOS27_3 ? "系统与 App 保护覆盖（原辅助功能）" : "辅助功能权限",
+                            subtitle: isOS27_3
+                                ? "用于识别菜单栏图标归属及模拟点击/移动。请在系统弹窗中选择「控制整台 Mac 和所有 App」（不要选「选择 App」）"
+                                : "用于识别菜单栏图标所属应用、检测菜单栏空白区域及模拟点击/移动图标",
+                            granted: permissions.hasAccessibility,
+                            primaryLabel: (isOS27_3 && permissions.didPromptAccessibility) ? "打开设置" : "去授权",
+                            secondaryLabel: "打开系统设置",
+                            onSecondary: {
+                                permissions.openAccessibilitySettings()
+                            }
                         ) {
                             permissions.requestAccessibility()
                         }
                     }
+                }
+
+                if !permissions.hasAccessibility && (isOS27_3 || show27Guide) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.shield.fill")
+                                .foregroundColor(.orange)
+                            Text("macOS 27.3+ 授权指引（重要）")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("1. macOS 27.3 已将「辅助功能」升级为「系统与 App 保护覆盖」。点击「去授权」后，请在系统弹窗中选择「绕过系统保护 / 控制整台 Mac 和所有 App」，并完成所有风险确认与密码/触控 ID 验证。")
+                            Text("2. 如果点开 WLP MenuBar 详情页显示「无项目」（误选了「选择 App」）：请先在列表中选中 WLP MenuBar → 点左下角「-」移除 → 退出并重新打开软件 → 重新授权。")
+                            Text("3. 确认列表下方显示「控制整台 Mac 和所有 App」后，点击下方「重启 WLP MenuBar」。")
+                            Text("4. 若仍无法勾选或按钮呈灰色，请检查是否受公司电脑 MDM 描述文件限制，或复制下方命令在终端重置后重试。")
+                        }
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 8) {
+                            Button(copiedResetCmd ? "已复制重置命令 ✓" : "复制终端重置命令") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(PermissionManager.resetAccessibilityCommand, forType: .string)
+                                copiedResetCmd = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                    copiedResetCmd = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Text(PermissionManager.resetAccessibilityCommand)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else if !permissions.hasAccessibility {
+                    Button("使用 macOS 27.3+ 遇到授权显示「无项目」？查看解决步骤") {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            show27Guide = true
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
                 }
 
                 HStack(spacing: 12) {
@@ -962,11 +1030,14 @@ struct PermissionsPane: View {
                     Spacer()
                 }
 
-                Text("提示：macOS 在首次开启「屏幕录制」或重新编译应用后，需要点击上方「重启 WLP MenuBar」。如果系统设置中开关已显示打开但此处仍提示未授权，请在系统设置列表中选中 WLP MenuBar.app，点击左下角「-」删除后重新「+」添加即可。")
+                Text("提示：首次开启「屏幕录制」或升级应用后，建议点击上方「重启 WLP MenuBar」。如果系统设置中已授权但此处仍提示未授权，请在列表中选中 WLP MenuBar，点左下角「-」删除后重新授权。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
             .padding(24)
+        }
+        .onAppear {
+            permissions.refresh()
         }
     }
 
@@ -984,6 +1055,9 @@ private struct PermissionRow: View {
     let title: String
     let subtitle: String
     let granted: Bool
+    var primaryLabel: String = "去授权"
+    var secondaryLabel: String? = nil
+    var onSecondary: (() -> Void)? = nil
     let onAuthorize: () -> Void
 
     var body: some View {
@@ -1011,11 +1085,19 @@ private struct PermissionRow: View {
                     .background(Color.green.opacity(0.12))
                     .clipShape(Capsule())
             } else {
-                Button("去授权") {
-                    onAuthorize()
+                HStack(spacing: 8) {
+                    if let secondaryLabel, let onSecondary {
+                        Button(secondaryLabel) {
+                            onSecondary()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button(primaryLabel) {
+                        onAuthorize()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.purple)
             }
         }
     }

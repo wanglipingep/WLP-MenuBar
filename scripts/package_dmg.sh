@@ -119,8 +119,11 @@ hdiutil convert "$RW_DMG" \
 
 rm -rf "$RW_DMG" "$STAGING_DIR"
 
-# 6. Sign final DMG with Apple Development certificate if available
-SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')"
+# 6. Sign final DMG with Developer ID (preferred) or Apple Development certificate if available
+SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')"
+fi
 if [[ -n "$SIGN_IDENTITY" ]]; then
     echo "🔏 Signing DMG with '$SIGN_IDENTITY'..."
     codesign --force --sign "$SIGN_IDENTITY" "$FINAL_DMG"
@@ -142,7 +145,7 @@ cat > "$MANIFEST_PATH" <<JSON
   "downloadURL": "https://wanglp.cn:8081/wlp-menubar/download/WLP-MenuBar-$VERSION.dmg",
   "pageURL": "https://wanglp.cn:8081/wlp-menubar/",
   "sha256": "$SHA256_HEX",
-  "notes": "新增内置双源自动更新系统：优先从官网主源检测与下载更新，遇到网络异常、HTTP 错误或校验失败时自动切换至 GitHub Releases 备用源。\n支持下载进度实时显示、SHA-256 完整性校验、一键静默挂载 DMG 原子替换并自动重启升级。\n新增「发现新版本」更新弹窗（支持 Markdown 更新日志渲染、来源标签与失败重试）、设置侧边栏更新徽章及菜单栏右键「检查更新」入口。"
+  "notes": "适配 macOS 27.3+「系统与 App 保护覆盖」（原辅助功能）授权流程：修复点击「去授权」后系统设置立刻抢焦遮挡原生授权弹窗导致误进「无项目」列表的问题。\n新增 macOS 27.3+ 权限设置页专属分步指引与「打开系统设置」「复制终端重置命令」快捷按钮，明确提示选择「控制整台 Mac 和所有 App」。\n补全 NSAccessibilityUsageDescription 与 NSAppleEventsUsageDescription 权限说明，并监听系统权限变更与窗口回到前台事件，授权后立即生效刷新。\n升级打包脚本支持 Universal（Apple 芯片 + Intel）通用二进制。"
 }
 JSON
 
