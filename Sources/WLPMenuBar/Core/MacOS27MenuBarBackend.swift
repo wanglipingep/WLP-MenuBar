@@ -8,6 +8,7 @@ import os.log
 enum TrackedApplicationsCodec {
     struct Entry {
         let bundleID: String?
+        let extraBundleIDs: [String]
         let isAllowed: Bool?
         let valueIndex: Int
     }
@@ -21,12 +22,37 @@ enum TrackedApplicationsCodec {
         return bundle["_0"] as? String
     }
 
+    private static func extractLocationBundleID(_ dict: [String: Any]?) -> String? {
+        guard let dict else { return nil }
+        if let bundle = dict["bundle"] as? [String: Any], let id = bundle["_0"] as? String, !id.isEmpty {
+            return id
+        }
+        if let id = dict["_0"] as? String, !id.isEmpty {
+            return id
+        }
+        return nil
+    }
+
     static func entries(in array: [Any]) -> [Entry] {
         guard array.count >= 2 else { return [] }
         return stride(from: 0, to: array.count - 1, by: 2).map { keyIndex in
-            Entry(
-                bundleID: bundleID(ofKey: array[keyIndex]),
-                isAllowed: (array[keyIndex + 1] as? [String: Any])?["isAllowed"] as? Bool,
+            let valueDict = array[keyIndex + 1] as? [String: Any]
+            let keyBID = bundleID(ofKey: array[keyIndex])
+            var extras: [String] = []
+            if let locBID = extractLocationBundleID(valueDict?["location"] as? [String: Any]), locBID != keyBID {
+                extras.append(locBID)
+            }
+            if let itemLocs = valueDict?["menuItemLocations"] as? [[String: Any]] {
+                for loc in itemLocs {
+                    if let bid = extractLocationBundleID(loc), bid != keyBID, !extras.contains(bid) {
+                        extras.append(bid)
+                    }
+                }
+            }
+            return Entry(
+                bundleID: keyBID ?? extras.first,
+                extraBundleIDs: extras,
+                isAllowed: valueDict?["isAllowed"] as? Bool,
                 valueIndex: keyIndex + 1
             )
         }
@@ -41,12 +67,25 @@ enum TrackedApplicationsCodec {
         return states
     }
 
-    static func trackedKey(for bundleID: String, aliases: [String], states: [String: Bool], containers: [String]) -> String? {
+    static func trackedKey(for bundleID: String, aliases: [String], states: [String: Bool], containers: [String], array: [Any]? = nil) -> String? {
         if states[bundleID] != nil { return bundleID }
         for alias in aliases where states[alias] != nil {
             return alias
         }
-        return containers.first { states[$0] != nil }
+        if let hit = containers.first(where: { states[$0] != nil }) {
+            return hit
+        }
+        // Fallback: match against entry.extraBundleIDs (e.g. location/menuItemLocations)
+        if let array {
+            let candidates = Set([bundleID] + aliases + containers)
+            for entry in entries(in: array) {
+                guard let keyID = entry.bundleID, states[keyID] != nil else { continue }
+                if !candidates.isDisjoint(with: entry.extraBundleIDs) {
+                    return keyID
+                }
+            }
+        }
+        return nil
     }
 
     static func settingAllowed(_ allowed: Bool, for bundleIDs: Set<String>, in array: [Any]) -> (array: [Any], changed: Set<String>) {
@@ -121,6 +160,18 @@ final class MacOS27MenuBarBackend {
     private let stateLock = NSLock()
     private var temporarilyAllowedBundleIDs: Set<String> = []
     private var tempAllowTimers: [String: Timer] = [:]
+    private(set) var lastSyncError: String?
+
+    var currentTemporarilyAllowedBundleIDs: Set<String> {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return temporarilyAllowedBundleIDs
+    }
+
+    func readAllowedStates() -> [String: Bool] {
+        guard let arr = try? readTrackedApplications() else { return [:] }
+        return TrackedApplicationsCodec.allowedStates(in: arr)
+    }
 
     // MARK: - CoreFoundation Container Calls
 
@@ -241,7 +292,8 @@ final class MacOS27MenuBarBackend {
                 for: id,
                 aliases: aliases,
                 states: states,
-                containers: containingBundleIDs(of: id)
+                containers: containingBundleIDs(of: id),
+                array: array
             ) {
                 resolvedKeys.insert(key)
             } else {
@@ -303,8 +355,10 @@ final class MacOS27MenuBarBackend {
 
         do {
             _ = try applyConcealedBundleIDs(desiredConcealed)
+            lastSyncError = nil
             return true
         } catch {
+            lastSyncError = error.localizedDescription
             logger.error("syncWithSettings failed: \(error.localizedDescription, privacy: .public)")
             return false
         }
@@ -436,7 +490,13 @@ final class MacOS27MenuBarBackend {
         }
 
         let isAgent = (rawBundleID == Self.menuBarAgentBundleID || rawBundleID == "com.apple.controlcenter")
-        let canonical = isAgent ? nil : AllowedMenuBarAppsProvider.shared.canonicalApp(for: rawBundleID)
+        let canonical: AllowedMenuBarApp?
+        if isAgent {
+            canonical = nil
+        } else {
+            canonical = AllowedMenuBarAppsProvider.shared.canonicalApp(for: rawBundleID)
+                ?? containingBundleIDs(of: rawBundleID).compactMap { AllowedMenuBarAppsProvider.shared.canonicalApp(for: $0) }.first
+        }
         let appName = canonical?.displayName ?? app.localizedName ?? rawBundleID
         let canonicalBundleID = canonical?.primaryBundleID ?? rawBundleID
         let appIcon = canonical?.appIcon ?? app.icon

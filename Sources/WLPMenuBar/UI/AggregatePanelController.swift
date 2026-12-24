@@ -22,6 +22,19 @@ final class AggregatePanelController: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleItemsDidRefresh),
+            name: .wlpItemsDidRefresh,
+            object: nil
+        )
+    }
+
+    @objc private func handleItemsDidRefresh() {
+        guard isVisible else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.repositionAndResize(anchorX: nil)
+        }
     }
 
     func toggle(anchorX: CGFloat? = nil) {
@@ -295,7 +308,11 @@ struct AggregatePanelRootView: View {
                 }
                 .padding(.horizontal, 10)
             } else {
-                HStack(spacing: 2) {
+                let totalTilesWidth = scanner.aggregatedItems.reduce(CGFloat(8)) { acc, item in
+                    acc + max(24, min(item.frame.width, 160)) + 6
+                }
+                let maxStripWidth = max(240, (NSScreen.screenWithMouse()?.frame.width ?? NSScreen.main?.frame.width ?? 1440) - 180)
+                let tilesRow = HStack(spacing: 2) {
                     ForEach(scanner.aggregatedItems) { item in
                         AggregateIconTile(
                             item: item,
@@ -312,6 +329,15 @@ struct AggregatePanelRootView: View {
                     }
                 }
                 .padding(.leading, 4)
+
+                if totalTilesWidth > maxStripWidth {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        tilesRow
+                    }
+                    .frame(width: maxStripWidth)
+                } else {
+                    tilesRow
+                }
             }
 
             Rectangle()

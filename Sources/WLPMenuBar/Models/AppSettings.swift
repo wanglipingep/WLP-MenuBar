@@ -386,6 +386,8 @@ final class AppSettings: ObservableObject {
     }
 
     @Published var sampledMenuBarColor: CodableRGBA = .defaultDarkBlue
+    /// Tracks whether the user changed spacing during this session so UI can surface an apply prompt on macOS 27+.
+    @Published var hasPendingSpacingRelaunch: Bool = false
 
     let hoverDelaySeconds: TimeInterval = 0.5
 
@@ -464,6 +466,16 @@ final class AppSettings: ObservableObject {
 
         self.isBootstrapping = false
         scheduleSaveSnapshot()
+
+        // Enforce owned spacing preset on launch & wake (guards against macOS 27 clearing ByHost keys on reboot)
+        enforceMenuBarSpacingIfDrifted()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.enforceMenuBarSpacingIfDrifted()
+        }
     }
 
     func setLayoutMode(_ mode: MenuBarItemVisibility, for bundleID: String, stableIdentifiers: [String] = []) {
@@ -567,38 +579,180 @@ final class AppSettings: ObservableObject {
     }
 
     private static func detectCurrentSpacingPreset() -> MenuBarSpacingPreset {
-        var exists: DarwinBoolean = false
-        let padding = CFPreferencesGetAppIntegerValue("NSStatusItemSelectionPadding" as CFString, kCFPreferencesAnyApplication, &exists)
-        guard exists.boolValue else { return .systemDefault }
+        let paddingKey = "NSStatusItemSelectionPadding" as CFString
+        let currentHostVal = CFPreferencesCopyValue(
+            paddingKey,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        ) as? Int
+        let anyHostVal = CFPreferencesCopyValue(
+            paddingKey,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? Int
+        guard let padding = currentHostVal ?? anyHostVal else { return .systemDefault }
         if padding <= 2 { return .compact }
         if padding <= 4 { return .small }
         if padding <= 8 { return .medium }
         return .systemDefault
     }
 
-    private func applyMenuBarSpacing(_ preset: MenuBarSpacingPreset) {
+    /// Ensures the user's chosen non-default spacing preset stays persisted in ByHost + Global preferences
+    /// if macOS 27 cleared the keys across a logout/reboot.
+    func enforceMenuBarSpacingIfDrifted() {
+        guard spacingPreset != .systemDefault,
+              let targetSpacing = spacingPreset.spacingValue,
+              let targetPadding = spacingPreset.selectionPaddingValue else {
+            return
+        }
+        let curSpacing = CFPreferencesCopyValue(
+            "NSStatusItemSpacing" as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        ) as? Int
+        let curPadding = CFPreferencesCopyValue(
+            "NSStatusItemSelectionPadding" as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        ) as? Int
+        if curSpacing != targetSpacing || curPadding != targetPadding {
+            writeMenuBarSpacingDefaults(spacingPreset)
+        }
+    }
+
+    private func writeMenuBarSpacingDefaults(_ preset: MenuBarSpacingPreset) {
         let spacingKey = "NSStatusItemSpacing" as CFString
         let paddingKey = "NSStatusItemSelectionPadding" as CFString
-        if let spacing = preset.spacingValue, let padding = preset.selectionPaddingValue {
-            CFPreferencesSetAppValue(spacingKey, NSNumber(value: spacing), kCFPreferencesAnyApplication)
-            CFPreferencesSetAppValue(paddingKey, NSNumber(value: padding), kCFPreferencesAnyApplication)
-        } else {
-            CFPreferencesSetAppValue(spacingKey, nil, kCFPreferencesAnyApplication)
-            CFPreferencesSetAppValue(paddingKey, nil, kCFPreferencesAnyApplication)
+        let spacingVal: CFPropertyList? = preset.spacingValue.map { NSNumber(value: $0) }
+        let paddingVal: CFPropertyList? = preset.selectionPaddingValue.map { NSNumber(value: $0) }
+
+        // Write to BOTH CurrentHost (ByHost/.GlobalPreferences, primary for macOS 13–27 AppKit & ControlCenter)
+        // AND AnyHost (.GlobalPreferences) so neither host domain overrides or reverts the other.
+        for host in [kCFPreferencesCurrentHost, kCFPreferencesAnyHost] {
+            CFPreferencesSetValue(spacingKey, spacingVal, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, host)
+            CFPreferencesSetValue(paddingKey, paddingVal, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, host)
+            CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, host)
         }
-        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
-        restartControlCenterForSpacing()
+    }
+
+    private func applyMenuBarSpacing(_ preset: MenuBarSpacingPreset) {
+        writeMenuBarSpacingDefaults(preset)
+        hasPendingSpacingRelaunch = true
+
+        // IMPORTANT:
+        // - On macOS 13–26: ControlCenter reads NSStatusItemSpacing on restart, so kickstarting ControlCenter
+        //   tightens system icons immediately.
+        // - On macOS 27+: MenuBarAgent hardcodes system icon spacing inside MenuBarLayoutParameters and NEVER reads
+        //   NSStatusItemSpacing. Kickstarting MenuBarAgent does NOT tighten spacing — it only blacks out the bar
+        //   for ~4s and flashes an un-settled frame that immediately snaps back! Third-party apps read
+        //   NSStatusItemSpacing at app launch, so we keep the bar rock-steady and let users apply via relaunch.
+        if !MacOS27MenuBarBackend.isMacOS27OrNewer {
+            restartControlCenterForSpacing()
+        }
+    }
+
+    /// Safely lists lightweight background menu-bar accessory apps (`.accessory`, outside `/System/`)
+    /// that can be relaunched to pick up the new `NSStatusItemSpacing` immediately without disrupting
+    /// foreground/document apps (Chrome, WeChat, IDEs, Terminal, Tencent Meeting, etc.).
+    func relaunchableMenuBarAccessoryApps() -> [NSRunningApplication] {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let systemPrefixes = ["/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"]
+        let protectedBundleSubstrings = [
+            "wechat", "wework", "dingtalk", "meeting", "chrome", "safari", "firefox", "edge",
+            "idea", "jetbrains", "vscode", "xcode", "terminal", "iterm", "cursor", "antigravity"
+        ]
+        return NSWorkspace.shared.runningApplications.filter { app in
+            guard !app.isTerminated,
+                  app.processIdentifier != myPID,
+                  app.activationPolicy == .accessory,
+                  let bid = app.bundleIdentifier, !bid.hasPrefix("com.apple."),
+                  let url = app.bundleURL, url.pathExtension == "app" else {
+                return false
+            }
+            let path = url.resolvingSymlinksInPath().path
+            if systemPrefixes.contains(where: { path.hasPrefix($0) }) { return false }
+            let lowerBID = bid.lowercased()
+            if protectedBundleSubstrings.contains(where: { lowerBID.contains($0) }) { return false }
+            return true
+        }
+    }
+
+    /// Relaunches lightweight accessory menu bar apps (optional) and/or WLP MenuBar itself so `NSStatusItemSpacing`
+    /// takes effect immediately.
+    func applySpacingByRelaunching(includeAccessories: Bool) {
+        hasPendingSpacingRelaunch = false
+        let targets = includeAccessories ? relaunchableMenuBarAccessoryApps() : []
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            for app in targets {
+                guard let bundleURL = app.bundleURL else { continue }
+                app.terminate()
+                let deadline = Date().addingTimeInterval(2.0)
+                while !app.isTerminated && Date() < deadline {
+                    usleep(50_000)
+                }
+                if app.isTerminated {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = false
+                    config.addsToRecentItems = false
+                    NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in }
+                }
+            }
+
+            // Relaunch WLP MenuBar itself cleanly so our own status item picks up the new spacing too
+            DispatchQueue.main.async {
+                let bundlePath = Bundle.main.bundlePath
+                let pid = ProcessInfo.processInfo.processIdentifier
+                let escaped = "'" + bundlePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                proc.arguments = ["-c", "for i in {1..30}; do kill -0 \(pid) 2>/dev/null || break; sleep 0.1; done; open \(escaped)"]
+                try? proc.run()
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     func restartControlCenterForSpacing() {
         DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            task.arguments = ["ControlCenter"]
-            try? task.run()
-            task.waitUntilExit()
+            let uid = getuid()
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            func kickstart(_ label: String) -> Bool {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                proc.arguments = ["kickstart", "-k", "gui/\(uid)/\(label)"]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    return proc.terminationStatus == 0
+                } catch {
+                    return false
+                }
+            }
+
+            func killProcess(_ name: String) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+                proc.arguments = [name]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+                proc.waitUntilExit()
+            }
+
+            // macOS 13–26: refresh ControlCenter & SystemUIServer
+            if !kickstart("com.apple.controlcenter") {
+                killProcess("ControlCenter")
+            }
+            _ = kickstart("com.apple.SystemUIServer.agent")
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) {
                 MenuBarHider.shared.hideHiddenItems(forceResnap: true)
                 MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
                     let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }

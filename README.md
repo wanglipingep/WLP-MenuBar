@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/images/icon.png" width="128" height="128" alt="WLP MenuBar macOS 菜单栏聚合管理工具图标" />
   <h1>WLP MenuBar</h1>
-  <p><strong>轻量、开源、原生 Swift 打造的 macOS 菜单栏聚合管理工具（支持 macOS 13 – macOS 26 Tahoe）</strong></p>
+  <p><strong>轻量、开源、原生 Swift 打造的 macOS 菜单栏聚合管理工具（支持 macOS 13 – macOS 27+）</strong></p>
   <p><em>A Free, Open-Source, Native Swift macOS Menu Bar Manager &amp; Aggregator — Alternative to Bartender, Ice &amp; iBar</em></p>
   <p>告别 MacBook 刘海屏遮挡与顶部菜单栏杂乱 · 悬浮聚合栏 · 悬停秒出 · 0.0% 静默待机 CPU · 100% 本地离线 · 永久免费无广告</p>
 
@@ -12,7 +12,7 @@
     <a href="https://wanglp.cn:8081/wlp-menubar/">
       <img src="https://img.shields.io/badge/Live%20Demo-%E5%AE%98%E7%BD%91%E4%BA%A4%E4%BA%92%E6%BC%94%E7%A4%BA-1faf5a?style=for-the-badge" alt="官网在线交互演示" />
     </a>
-    <img src="https://img.shields.io/badge/macOS-13.0%20--%2026%20Tahoe-000000?style=for-the-badge&logo=apple" alt="macOS 13 to 26 Tahoe" />
+    <img src="https://img.shields.io/badge/macOS-13.0%20--%2027+-000000?style=for-the-badge&logo=apple" alt="macOS 13 to 27+" />
     <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25-10b981?style=for-the-badge" alt="0.0% Idle CPU" />
     <img src="https://img.shields.io/badge/Swift-AppKit%20%2B%20SwiftUI-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Native Swift AppKit SwiftUI" />
     <a href="LICENSE">
@@ -124,13 +124,13 @@
   - 支持 **3s – 60s** 自动隐藏延迟时间滑块调节；点击聚合栏图标使用完毕后自动收起恢复整洁。
   - 所有用户配置（触发方式、图标间隙、状态栏图标、背景色、各应用三态规则等）采用 `UserDefaults` + `~/Library/Application Support/WLP MenuBar/settings.json` 双重异步防抖持久化，重启或覆盖升级绝不丢失。
 - **🪶 纯原生轻量化，永久免费开源**
-  - 100% 原生 Swift（AppKit + SwiftUI）构建，无 Electron 臃肿运行时，100% 本地离线运行，支持 **Apple Silicon (M1/M2/M3/M4)** 与 **macOS 13 – macOS 26 Tahoe**。
+  - 100% 原生 Swift（AppKit + SwiftUI）构建，无 Electron 臃肿运行时，100% 本地离线运行，Universal 通用版支持 **Apple Silicon (M1/M2/M3/M4) + Intel** 与 **macOS 13 – macOS 27+**。
 
 ---
 
 ## 📦 下载与安装
 
-1. 前往 [**GitHub Releases 页面**](https://github.com/wanglipingep/WLP-MenuBar/releases/latest) 下载最新的 `WLP-MenuBar-1.2.1.dmg`。
+1. 前往 [**GitHub Releases 页面**](https://github.com/wanglipingep/WLP-MenuBar/releases/latest) 下载最新的 `WLP-MenuBar-1.2.5.dmg`。
 2. 双击打开 DMG，将左侧 **`WLP MenuBar.app`** 拖入右侧 **`Applications（应用程序）`** 文件夹（覆盖升级自动保留所有配置）。
 3. 在「应用程序」或聚焦搜索（Spotlight）中打开 **WLP MenuBar**。
 4. 首次运行按「权限设置」页引导开启两项系统权限即可完整体验：
@@ -156,12 +156,17 @@ cd WLP-MenuBar
 ./scripts/package_dmg.sh
 ```
 
-打包产物位于 `build/WLP-MenuBar-1.2.1.dmg`（并同步生成官网更新清单 `build/latest.json`）。
+打包产物位于 `build/WLP-MenuBar-1.2.5.dmg`（并同步生成官网更新清单 `build/latest.json`）。
 
 ---
 
 ## 📝 更新日志（Changelog）
 
+- **v1.2.5**（2026-12-24）：完整重构 **macOS 27+（含 27.3 `MenuBarAgent` 架构）** 原生聚合与扫描后端：
+  - 新增原生 `trackedApplications` 容器偏好显示/隐藏引擎与并发 `AXExtrasMenuBar` 扫描，解决运行中应用误显「无菜单栏图标」、部分原生 AppKit/Qt 应用（如千问、腾讯会议）点击聚合后布局仍显示「显示」及聚合栏漏显图标的问题；退出或重启自动恢复所有已隐藏应用。
+  - 修复 macOS 27.3 切换菜单栏图标间隙时触发 `MenuBarAgent` 重启导致的黑屏闪烁与假回弹；双域（`CurrentHost` + `AnyHost`）写入并在启动/唤醒时自动守护防丢失，新增安全的「重启应用生效」快捷操作，同时完整兼容 macOS 13–26。
+  - 聚合栏支持动态宽度与超宽横向滚动，全部已聚合应用图标完整展示。
+- **v1.2.2**（2026-12-18）：适配 macOS 27.3+「系统与 App 保护覆盖」（原辅助功能）授权流程与 Universal 通用二进制构建。
 - **v1.2.1**（2026-12-15）：新增内置**双源自动更新系统**（官网主源 `wanglp.cn:8081` 优先，异常自动切换 GitHub Releases 备用源），支持下载进度显示、SHA-256 完整性校验、一键静默挂载 DMG 替换升级与自动重启；新增更新弹窗（含 Markdown 更新日志与错误重试）、侧边栏 `↑ vX.Y.Z` 徽章与右键菜单「检查更新」入口。
 - **v1.2.0**（2026-12-13）：彻底修复 macOS 26 及 MacBook Pro 刘海屏「显示 ↔ 聚合」切换问题；新增直连 `CGWindowID` 两阶段移动引擎与串行互斥，兼容宽图标应用；静默待机 CPU 降至 **0.0%**，常驻内存由 ~214 MB 降至 **~112 MB**。
 - **v1.1.1**（2026-12-12）：修复「显示 ↔ 聚合」切换偶发无效与多显示器定位偏移；采用与 ControlCenter 一致的事件序列提升第三方应用重排稳定性。
@@ -198,7 +203,7 @@ cd WLP-MenuBar
 
 ## 🌐 Overview (English)
 
-**WLP MenuBar** is a lightweight, native Swift (**AppKit + SwiftUI**) **macOS Menu Bar Manager & Aggregator** supporting **macOS 13 Ventura through macOS 26 Tahoe** (including **MacBook Pro Notch** and multi-monitor setups). Built as a fast, 100% offline, ad-free, **MIT open-source alternative to Bartender, Ice, iBar (Aggregation Mode), and Hidden Bar**.
+**WLP MenuBar** is a lightweight, native Swift (**AppKit + SwiftUI**) **macOS Menu Bar Manager & Aggregator** supporting **macOS 13 Ventura through macOS 27+** (including **MacBook Pro Notch**, `MenuBarAgent`, and multi-monitor setups). Built as a fast, 100% offline, ad-free, **MIT open-source alternative to Bartender, Ice, iBar (Aggregation Mode), and Hidden Bar**.
 
 ### Key Highlights
 - **Floating Aggregation Bar**: Keeps your MacBook notch & top menu bar clean by hiding secondary status icons into a sleek frosted floating bar right below the menu bar with crisp Retina transparent icon rendering.

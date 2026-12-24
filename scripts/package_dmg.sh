@@ -64,23 +64,22 @@ sleep 1.5
 # Apply Finder view options, background picture, and exact icon coordinates
 osascript <<EOF
 tell application "Finder"
-    set volAlias to (POSIX file "$MOUNT_DIR" as alias)
-    set bgAlias to (POSIX file "$MOUNT_DIR/.background/background.png" as alias)
-    open volAlias
-    delay 1.0
-    tell Finder window 1
-        set current view to icon view
+    tell disk "$ACTUAL_VOL_NAME"
+        open
+        delay 1.0
+        set win to container window
+        set current view of win to icon view
         try
-            set toolbar visible to false
+            set toolbar visible of win to false
         end try
         try
-            set statusbar visible to false
+            set statusbar visible of win to false
         end try
         try
-            set sidebar width to 0
+            set sidebar width of win to 0
         end try
-        set the bounds to {260, 180, 860, 560}
-        set viewOptions to the icon view options
+        set bounds of win to {260, 180, 860, 560}
+        set viewOptions to icon view options of win
         try
             set arrangement of viewOptions to not arranged
         end try
@@ -91,11 +90,12 @@ tell application "Finder"
             set text size of viewOptions to 13
         end try
         try
-            set background picture of viewOptions to bgAlias
+            set background picture of viewOptions to file ".background:background.png"
         end try
         delay 0.5
-        set position of item "$APP_NAME.app" to {165, 185}
-        set position of item "Applications" to {435, 185}
+        set position of item "$APP_NAME.app" of win to {165, 185}
+        set position of item "Applications" of win to {435, 185}
+        update without registering applications
         delay 1.2
         close
     end tell
@@ -145,7 +145,7 @@ cat > "$MANIFEST_PATH" <<JSON
   "downloadURL": "https://wanglp.cn:8081/wlp-menubar/download/WLP-MenuBar-$VERSION.dmg",
   "pageURL": "https://wanglp.cn:8081/wlp-menubar/",
   "sha256": "$SHA256_HEX",
-  "notes": "彻底重构 macOS 27+（含 macOS 27.3）菜单栏聚合与扫描后端：适配 MenuBarAgent 统一合成架构，解决运行中程序误显「无菜单栏图标」及占位条失效导致「显示 ↔ 聚合」无法隐藏的问题。\n新增 macOS 27 原生 trackedApplications 容器偏好隐藏/显示引擎（退出或重启自动完整恢复，绝不影响用户自行关闭的系统项）与并发 AXExtrasMenuBar 扫描。\n支持隐藏前自动采集高清菜单栏原图切片并在聚合栏回放原生左/右键点击，同时保留 macOS 13–26 全部现有能力无回归。"
+  "notes": "修复 macOS 27.3 切换菜单栏图标间隙时触发 MenuBarAgent 重启导致 4 秒黑屏闪烁并看似回弹的问题：macOS 27+ 不再重启 MenuBarAgent，保持顶栏稳定，并新增启动/唤醒时自动守护 CurrentHost 间隙配置防止重启丢失。\n新增「重启应用生效」安全重启选项：可一键安全重启轻量后台菜单栏应用与 WLP MenuBar（自动跳过微信/浏览器/IDE/会议等前台软件），让第三方应用新间隙立即生效；同时清晰说明 macOS 27+ 系统内置图标（Wi-Fi/电池/时钟等）由系统固定间距。\n完整保留 macOS 13–26 控制中心实时刷新能力与 macOS 27.3 聚合栏/布局状态修复。"
 }
 JSON
 

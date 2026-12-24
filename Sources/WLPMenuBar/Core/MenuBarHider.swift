@@ -107,7 +107,10 @@ final class MenuBarHider: NSObject {
         cachedMainWID = nil
         widLock.unlock()
 
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // On macOS 27+, variableLength lets WLP's own icon tighten with NSStatusItemSpacing;
+        // on macOS 13–26, keep squareLength for rock-solid spacer alignment.
+        let mainLen: CGFloat = MacOS27MenuBarBackend.isMacOS27OrNewer ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        let item = NSStatusBar.system.statusItem(withLength: mainLen)
         item.autosaveName = Self.mainAutosaveName
         item.behavior = [.removalAllowed]
         if let button = item.button {

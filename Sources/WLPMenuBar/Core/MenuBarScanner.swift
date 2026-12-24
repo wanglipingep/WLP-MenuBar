@@ -218,7 +218,12 @@ final class MenuBarScanner: ObservableObject {
     private func publishItemsIfChanged(_ items: [MenuBarItemInfo]) {
         let aggregated = items
             .filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-            .sorted { $0.frame.minX < $1.frame.minX }
+            .sorted { a, b in
+                if abs(a.frame.minX - b.frame.minX) > 1.0 {
+                    return a.frame.minX < b.frame.minX
+                }
+                return a.displayName.localizedStandardCompare(b.displayName) == .orderedAscending
+            }
 
         let visible = items
             .filter { !$0.isAggregatedHidden }
@@ -502,17 +507,85 @@ final class MenuBarScanner: ObservableObject {
         let settings = AppSettings.shared
         let foreverSet = settings.foreverHiddenIDs
         let isTemporarilyRevealed = MenuBarHider.shared.isTemporarilyRevealed
+        let recorded = backend.recordedDisallowed
+        let trackedStates = backend.readAllowedStates()
+        let tempAllowed = backend.currentTemporarilyAllowedBundleIDs
+
+        /// On macOS 27+, hiding an app via `trackedApplications[id].isAllowed = false` stops MenuBarAgent
+        /// from drawing its icon, BUT many native AppKit/Qt apps (e.g. 千问, 腾讯会议) STILL keep their
+        /// NSStatusItem node in their own process's `AXExtrasMenuBar` tree with a non-zero frame!
+        /// Therefore we MUST cross-check `recorded`, `trackedStates`, and `AppSettings` rather than blindly
+        /// treating every AX node as visible.
+        func isConcealedOnMacOS27(
+            canonicalID: String,
+            rawID: String,
+            aliases: [String],
+            frame: CGRect?,
+            isSystemItem: Bool
+        ) -> Bool {
+            guard !isSystemItem else { return false }
+            if isTemporarilyRevealed { return false }
+
+            let allIDs = Set([canonicalID, rawID] + aliases + backend.containingBundleIDs(of: rawID))
+            if !allIDs.isDisjoint(with: tempAllowed) {
+                return false
+            }
+            if !allIDs.isDisjoint(with: recorded) {
+                return true
+            }
+            for id in allIDs {
+                if trackedStates[id] == false {
+                    return true
+                }
+            }
+            if let frame, frame.maxX <= ctx.target.frame.minX + 2 {
+                return true
+            }
+            // Fallback: if user set .aggregated/.foreverHidden and MenuBarAgent does not report it explicitly allowed
+            let savedMode = settings.savedLayoutMode(for: canonicalID) ?? settings.savedLayoutMode(for: rawID)
+            if savedMode == .aggregated || savedMode == .foreverHidden {
+                let explicitlyAllowed = allIDs.contains { trackedStates[$0] == true }
+                if !explicitlyAllowed {
+                    return true
+                }
+            }
+            return false
+        }
 
         var items: [MenuBarItemInfo] = []
         items.reserveCapacity(liveAX.count + 16)
-        var seenLiveBundleIDs = Set<String>()
+        var seenVisibleOrHiddenBundleIDs = Set<String>()
+        var emittedHiddenBundleIDs = Set<String>()
 
         for axItem in liveAX {
             if axItem.canonicalBundleID == Bundle.main.bundleIdentifier { continue }
-            seenLiveBundleIDs.insert(axItem.canonicalBundleID)
+            let canonicalApp = AllowedMenuBarAppsProvider.shared.canonicalApp(for: axItem.canonicalBundleID)
+                ?? AllowedMenuBarAppsProvider.shared.canonicalApp(for: axItem.rawBundleID)
+            let aliases = canonicalApp?.menuItemBundleIDs ?? []
 
-            // Snapshot crisp Retina slice while the icon is visible on-screen so it renders cleanly after hiding
-            if !axItem.isSystemItem && axItem.frame.width > 1 && axItem.frame.height > 1 {
+            let isHidden = isConcealedOnMacOS27(
+                canonicalID: axItem.canonicalBundleID,
+                rawID: axItem.rawBundleID,
+                aliases: aliases,
+                frame: axItem.frame,
+                isSystemItem: axItem.isSystemItem
+            )
+
+            seenVisibleOrHiddenBundleIDs.insert(axItem.canonicalBundleID)
+            seenVisibleOrHiddenBundleIDs.insert(axItem.rawBundleID)
+            aliases.forEach { seenVisibleOrHiddenBundleIDs.insert($0) }
+
+            // Deduplicate: when an app is hidden/aggregated on macOS 27, emit at most 1 clean tile per app
+            if isHidden {
+                if emittedHiddenBundleIDs.contains(axItem.canonicalBundleID) { continue }
+                emittedHiddenBundleIDs.insert(axItem.canonicalBundleID)
+            }
+
+            // ONLY snapshot top menu bar pixels while the icon is genuinely visible on-screen!
+            if !isHidden && !axItem.isSystemItem
+                && axItem.frame.width > 1 && axItem.frame.height > 1
+                && axItem.frame.minX >= ctx.target.frame.minX - 2
+                && axItem.frame.maxX <= ctx.target.frame.maxX + 2 {
                 MenuBarCapturer.shared.captureVisibleScreenSlice(
                     rect: axItem.frame,
                     bundleID: axItem.canonicalBundleID,
@@ -523,7 +596,10 @@ final class MenuBarScanner: ObservableObject {
             let titlePart = axItem.title.isEmpty ? "Item-0" : axItem.title
             let ownerPart = axItem.canonicalBundleID.isEmpty ? axItem.ownerName : axItem.canonicalBundleID
             let stableID = "\(titlePart) >>> \(ownerPart)"
-            let isForever = foreverSet.contains(stableID) || foreverSet.contains(axItem.canonicalBundleID)
+            let savedMode = settings.savedLayoutMode(for: axItem.canonicalBundleID)
+            let isForever = (savedMode == .foreverHidden)
+                || foreverSet.contains(stableID)
+                || foreverSet.contains(axItem.canonicalBundleID)
             let captured = MenuBarCapturer.shared.cachedImage(forBundleID: axItem.canonicalBundleID)
                 ?? MenuBarCapturer.shared.cachedImage(for: axItem.windowID)
 
@@ -533,9 +609,11 @@ final class MenuBarScanner: ObservableObject {
                 ownerName: axItem.ownerName,
                 bundleIdentifier: axItem.canonicalBundleID,
                 windowTitle: axItem.title,
-                frame: axItem.frame,
-                isOnScreen: true,
-                isAggregatedHidden: false,
+                frame: isHidden
+                    ? CGRect(x: ctx.target.frame.minX - 60, y: ctx.target.cgTopY, width: 26, height: ctx.target.menuBarHeight)
+                    : axItem.frame,
+                isOnScreen: !isHidden,
+                isAggregatedHidden: isHidden,
                 isForeverHidden: isForever,
                 capturedImage: captured,
                 appIcon: axItem.appIcon
@@ -543,24 +621,33 @@ final class MenuBarScanner: ObservableObject {
         }
 
         // Synthesize running apps currently hidden via native `trackedApplications` (isAllowed = false)
-        // so they appear in the Floating Aggregation Bar AND never falsely show "无菜单栏图标" in Layout!
+        // whose processes removed/zeroed their AXExtrasMenuBar nodes when hidden.
         if !isTemporarilyRevealed {
-            let recorded = backend.recordedDisallowed
             let allowedApps = AllowedMenuBarAppsProvider.shared.allowedApps
+            let runningApps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
             let runningByBID: [String: NSRunningApplication] = Dictionary(
-                NSWorkspace.shared.runningApplications.compactMap { app in
-                    guard !app.isTerminated, let bid = app.bundleIdentifier else { return nil }
+                runningApps.compactMap { app in
+                    guard let bid = app.bundleIdentifier else { return nil }
                     return (bid, app)
                 },
                 uniquingKeysWith: { first, _ in first }
             )
 
             for app in allowedApps where app.isRunning && !app.isSystemItem {
-                if seenLiveBundleIDs.contains(app.primaryBundleID) { continue }
+                if seenVisibleOrHiddenBundleIDs.contains(app.primaryBundleID) { continue }
+                let isHidden = isConcealedOnMacOS27(
+                    canonicalID: app.primaryBundleID,
+                    rawID: app.primaryBundleID,
+                    aliases: app.menuItemBundleIDs,
+                    frame: nil,
+                    isSystemItem: false
+                )
                 let savedMode = settings.savedLayoutMode(for: app.primaryBundleID)
-                let isDisallowed = recorded.contains(app.primaryBundleID)
-                    || app.menuItemBundleIDs.contains(where: { recorded.contains($0) })
-                guard isDisallowed || savedMode == .aggregated || savedMode == .foreverHidden else { continue }
+                guard isHidden || savedMode == .aggregated || savedMode == .foreverHidden else { continue }
+                if !app.allBundleIDs.isDisjoint(with: tempAllowed) { continue }
+
+                seenVisibleOrHiddenBundleIDs.insert(app.primaryBundleID)
+                emittedHiddenBundleIDs.insert(app.primaryBundleID)
 
                 let pid = runningByBID[app.primaryBundleID]?.processIdentifier
                     ?? app.menuItemBundleIDs.compactMap({ runningByBID[$0]?.processIdentifier }).first
@@ -582,6 +669,30 @@ final class MenuBarScanner: ObservableObject {
                     isForeverHidden: isForever,
                     capturedImage: cachedImg,
                     appIcon: app.appIcon
+                ))
+            }
+
+            // Also cover any running app saved as .aggregated/.foreverHidden even if not in allowedApps
+            for (bid, mode) in settings.itemLayoutModes where mode == .aggregated || mode == .foreverHidden {
+                guard !bid.hasPrefix("com.apple."),
+                      !seenVisibleOrHiddenBundleIDs.contains(bid),
+                      !tempAllowed.contains(bid),
+                      let running = runningByBID[bid] else { continue }
+                seenVisibleOrHiddenBundleIDs.insert(bid)
+                let wid = MacOS27MenuBarBackend.syntheticWindowID(bundleID: bid, index: 0)
+                let cachedImg = MenuBarCapturer.shared.cachedImage(forBundleID: bid)
+                items.append(MenuBarItemInfo(
+                    windowID: wid,
+                    ownerPID: running.processIdentifier,
+                    ownerName: running.localizedName ?? bid,
+                    bundleIdentifier: bid,
+                    windowTitle: "Item-0",
+                    frame: CGRect(x: ctx.target.frame.minX - 60, y: ctx.target.cgTopY, width: 26, height: ctx.target.menuBarHeight),
+                    isOnScreen: false,
+                    isAggregatedHidden: true,
+                    isForeverHidden: mode == .foreverHidden,
+                    capturedImage: cachedImg,
+                    appIcon: running.icon
                 ))
             }
         }

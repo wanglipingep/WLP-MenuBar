@@ -278,6 +278,8 @@ private struct SidebarTabButton: View {
 
 struct GeneralSettingsPane: View {
     @ObservedObject var settings: AppSettings
+    @State private var showSpacingRelaunchAlert = false
+    @State private var relaunchPreviewNames: [String] = []
 
     var body: some View {
         ScrollView {
@@ -339,10 +341,26 @@ struct GeneralSettingsPane: View {
                                         .background(Color.primary.opacity(0.07))
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                         .animation(.easeInOut(duration: 0.2), value: settings.spacingPreset)
+
+                                        if settings.hasPendingSpacingRelaunch || MacOS27MenuBarBackend.isMacOS27OrNewer {
+                                            Button("重启应用生效") {
+                                                let apps = settings.relaunchableMenuBarAccessoryApps()
+                                                relaunchPreviewNames = apps.compactMap { $0.localizedName }
+                                                showSpacingRelaunchAlert = true
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .help("重启轻量菜单栏应用与 WLP MenuBar，使新图标间隙立即生效")
+                                        }
                                     }
-                                    Text("*切换间隙后会自动刷新系统控制中心，顶部菜单栏图标间隙将立即更新")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                                    Text(
+                                        MacOS27MenuBarBackend.isMacOS27OrNewer
+                                            ? "*macOS 27+ 系统内置图标（Wi-Fi/电池/时钟等）间距由系统固定不可修改；本设置对第三方菜单栏应用生效，配置已写入系统偏好，点击「重启应用生效」或重新打开对应应用/注销重登后即可生效"
+                                            : "*切换间隙后将自动刷新系统控制中心（系统图标立即生效），已运行的第三方应用需重新打开或点击「重启应用生效」"
+                                    )
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }
@@ -476,6 +494,23 @@ struct GeneralSettingsPane: View {
                 }
             }
             .padding(24)
+        }
+        .alert("立即应用菜单栏图标间隙？", isPresented: $showSpacingRelaunchAlert) {
+            if !relaunchPreviewNames.isEmpty {
+                Button("重启轻量菜单栏应用（含 WLP）") {
+                    settings.applySpacingByRelaunching(includeAccessories: true)
+                }
+            }
+            Button("仅重启 WLP MenuBar") {
+                settings.applySpacingByRelaunching(includeAccessories: false)
+            }
+            Button("稍后手动重启", role: .cancel) {}
+        } message: {
+            if relaunchPreviewNames.isEmpty {
+                Text("系统偏好已保存。重启 WLP MenuBar 与其他第三方菜单栏应用（或注销重新登录）后，新间隙将立即生效。")
+            } else {
+                Text("系统偏好已保存。将安全重启以下后台菜单栏小工具及 WLP MenuBar（不会关闭微信、浏览器、IDE 或会议软件）：\n\(relaunchPreviewNames.prefix(8).joined(separator: "、"))\(relaunchPreviewNames.count > 8 ? " 等 \(relaunchPreviewNames.count) 个" : "")")
+            }
         }
     }
 
@@ -748,6 +783,11 @@ private struct UnifiedAppLayoutRow: View {
         let isForever = settings.foreverHiddenIDs.contains(primaryBundleID)
             || (!liveItems.isEmpty && liveItems.allSatisfy { settings.foreverHiddenIDs.contains($0.stableIdentifier) })
         if isForever { return .foreverHidden }
+        if MacOS27MenuBarBackend.isMacOS27OrNewer,
+           MenuBarHider.shared.isTemporarilyRevealed,
+           let saved = settings.savedLayoutMode(for: primaryBundleID) {
+            return saved
+        }
         if !liveItems.isEmpty {
             // If all live items are aggregated -> .aggregated; if any is visible -> .alwaysVisible
             let allAggregated = liveItems.allSatisfy { $0.isAggregatedHidden }
@@ -825,6 +865,8 @@ private struct UnifiedAppLayoutRow: View {
         settings.setLayoutMode(mode, for: primaryBundleID, stableIdentifiers: stableIDs)
 
         if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            // Ensure MenuBarAgent receives the newly saved layout mode immediately.
+            // If an app is hidden/shown while already running, MenuBarScanner refreshes both Layout & Aggregation Bar.
             state.pendingModeByBundleID[primaryBundleID] = mode
             let wantsVisible = (mode == .alwaysVisible)
             MenuBarClicker.shared.moveItems(liveItems, toVisible: wantsVisible) { _ in
