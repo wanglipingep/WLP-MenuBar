@@ -259,6 +259,12 @@ final class MenuBarScanner: ObservableObject {
     ) -> (items: [MenuBarItemInfo], dividerRect: CGRect?, spacerRect: CGRect?) {
         AllowedMenuBarAppsProvider.shared.reload(force: forceReloadApps)
 
+        // On macOS 27+, MenuBarAgent composites all status items into a single unified host window,
+        // so CGSGetProcessMenuBarWindowList no longer returns per-item windows. Use concurrent AXExtrasMenuBar discovery!
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            return performMacOS27AXScanWork(ctx: ctx)
+        }
+
         let target = ctx.target
         let screenCGMinX = target.frame.minX
         let screenCGMaxX = target.frame.maxX
@@ -342,6 +348,12 @@ final class MenuBarScanner: ObservableObject {
             }
 
             screenRawWindows.append(RawWin(wid: wid, rect: rect, meta: meta, title: title))
+        }
+
+        // Runtime safety net: if CGS window list returned zero individual items on a newer OS,
+        // fall back automatically to concurrent AXExtrasMenuBar discovery.
+        if screenRawWindows.isEmpty && (PermissionManager.shared.fastHasAccessibility || AXIsProcessTrusted()) {
+            return performMacOS27AXScanWork(ctx: ctx)
         }
 
         // Identify WLPMenuBarStatusItem on this screen:
@@ -478,6 +490,114 @@ final class MenuBarScanner: ObservableObject {
         }
 
         return (items, screenMainRect, screenSpacerRect)
+    }
+
+    // MARK: - macOS 27+ Native AXExtrasMenuBar + MenuBarAgent Scanner
+
+    private func performMacOS27AXScanWork(
+        ctx: (target: ScreenGeometry, allScreens: [ScreenGeometry], primaryHeight: CGFloat)
+    ) -> (items: [MenuBarItemInfo], dividerRect: CGRect?, spacerRect: CGRect?) {
+        let backend = MacOS27MenuBarBackend.shared
+        let liveAX = backend.scanLiveAXItems(excludePID: myPID)
+        let settings = AppSettings.shared
+        let foreverSet = settings.foreverHiddenIDs
+        let isTemporarilyRevealed = MenuBarHider.shared.isTemporarilyRevealed
+
+        var items: [MenuBarItemInfo] = []
+        items.reserveCapacity(liveAX.count + 16)
+        var seenLiveBundleIDs = Set<String>()
+
+        for axItem in liveAX {
+            if axItem.canonicalBundleID == Bundle.main.bundleIdentifier { continue }
+            seenLiveBundleIDs.insert(axItem.canonicalBundleID)
+
+            // Snapshot crisp Retina slice while the icon is visible on-screen so it renders cleanly after hiding
+            if !axItem.isSystemItem && axItem.frame.width > 1 && axItem.frame.height > 1 {
+                MenuBarCapturer.shared.captureVisibleScreenSlice(
+                    rect: axItem.frame,
+                    bundleID: axItem.canonicalBundleID,
+                    windowID: axItem.windowID
+                )
+            }
+
+            let titlePart = axItem.title.isEmpty ? "Item-0" : axItem.title
+            let ownerPart = axItem.canonicalBundleID.isEmpty ? axItem.ownerName : axItem.canonicalBundleID
+            let stableID = "\(titlePart) >>> \(ownerPart)"
+            let isForever = foreverSet.contains(stableID) || foreverSet.contains(axItem.canonicalBundleID)
+            let captured = MenuBarCapturer.shared.cachedImage(forBundleID: axItem.canonicalBundleID)
+                ?? MenuBarCapturer.shared.cachedImage(for: axItem.windowID)
+
+            items.append(MenuBarItemInfo(
+                windowID: axItem.windowID,
+                ownerPID: axItem.pid,
+                ownerName: axItem.ownerName,
+                bundleIdentifier: axItem.canonicalBundleID,
+                windowTitle: axItem.title,
+                frame: axItem.frame,
+                isOnScreen: true,
+                isAggregatedHidden: false,
+                isForeverHidden: isForever,
+                capturedImage: captured,
+                appIcon: axItem.appIcon
+            ))
+        }
+
+        // Synthesize running apps currently hidden via native `trackedApplications` (isAllowed = false)
+        // so they appear in the Floating Aggregation Bar AND never falsely show "无菜单栏图标" in Layout!
+        if !isTemporarilyRevealed {
+            let recorded = backend.recordedDisallowed
+            let allowedApps = AllowedMenuBarAppsProvider.shared.allowedApps
+            let runningByBID: [String: NSRunningApplication] = Dictionary(
+                NSWorkspace.shared.runningApplications.compactMap { app in
+                    guard !app.isTerminated, let bid = app.bundleIdentifier else { return nil }
+                    return (bid, app)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+
+            for app in allowedApps where app.isRunning && !app.isSystemItem {
+                if seenLiveBundleIDs.contains(app.primaryBundleID) { continue }
+                let savedMode = settings.savedLayoutMode(for: app.primaryBundleID)
+                let isDisallowed = recorded.contains(app.primaryBundleID)
+                    || app.menuItemBundleIDs.contains(where: { recorded.contains($0) })
+                guard isDisallowed || savedMode == .aggregated || savedMode == .foreverHidden else { continue }
+
+                let pid = runningByBID[app.primaryBundleID]?.processIdentifier
+                    ?? app.menuItemBundleIDs.compactMap({ runningByBID[$0]?.processIdentifier }).first
+                    ?? 0
+                let isForever = (savedMode == .foreverHidden) || foreverSet.contains(app.primaryBundleID)
+                let wid = MacOS27MenuBarBackend.syntheticWindowID(bundleID: app.primaryBundleID, index: 0)
+                let cachedImg = MenuBarCapturer.shared.cachedImage(forBundleID: app.primaryBundleID)
+                    ?? MenuBarCapturer.shared.cachedImage(for: wid)
+
+                items.append(MenuBarItemInfo(
+                    windowID: wid,
+                    ownerPID: pid,
+                    ownerName: app.displayName,
+                    bundleIdentifier: app.primaryBundleID,
+                    windowTitle: "Item-0",
+                    frame: CGRect(x: ctx.target.frame.minX - 60, y: ctx.target.cgTopY, width: 26, height: ctx.target.menuBarHeight),
+                    isOnScreen: false,
+                    isAggregatedHidden: true,
+                    isForeverHidden: isForever,
+                    capturedImage: cachedImg,
+                    appIcon: app.appIcon
+                ))
+            }
+        }
+
+        // Resolve WLP's own divider rect if available
+        var mainRect: CGRect? = nil
+        if let screenFrame = MenuBarHider.shared.mainStatusItemScreenFrame {
+            mainRect = CGRect(
+                x: screenFrame.origin.x,
+                y: ctx.primaryHeight - screenFrame.maxY,
+                width: screenFrame.width,
+                height: screenFrame.height
+            )
+        }
+
+        return (items, mainRect, nil)
     }
 
     // MARK: - Zero-IPC Blank Menu Bar Interval (safe to call on mouseMoved!)

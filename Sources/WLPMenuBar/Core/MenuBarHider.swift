@@ -42,6 +42,28 @@ final class MenuBarHider: NSObject {
     }
 
     func setup() {
+        // On macOS 27+, MenuBarAgent ignores wide NSStatusItem spacers; use native trackedApplications concealment.
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            createMainStatusItem()
+            // 1) Snapshot currently visible Retina menu bar icons first,
+            // 2) Apply native trackedApplications concealment, 3) Refresh scanned list.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true) { _ in
+                    _ = MacOS27MenuBarBackend.shared.syncWithSettings(temporarilyRevealed: false)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        MenuBarScanner.shared.scanAsync(forceReloadApps: true)
+                    }
+                }
+            }
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(updateMainStatusIcon),
+                name: .wlpStatusIconDidChange,
+                object: nil
+            )
+            return
+        }
+
         let defaults = UserDefaults.standard
         let mainPosKey = "NSStatusItem Preferred Position \(Self.mainAutosaveName)"
         let spacerPosKey = "NSStatusItem Preferred Position \(Self.spacerAutosaveName)"
@@ -199,6 +221,7 @@ final class MenuBarHider: NSObject {
     }
 
     func hasSpacerDriftGap() -> Bool {
+        if MacOS27MenuBarBackend.isMacOS27OrNewer { return false }
         guard !isTemporarilyRevealed else { return false }
         let chosen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first
         let minX = chosen?.frame.minX ?? 0
@@ -245,6 +268,10 @@ final class MenuBarHider: NSObject {
     ///   on-screen X, measures `liveMainPos = screenMaxX - liveMain.maxX`, writes `spacerPos = liveMainPos + 12`,
     ///   and creates exactly ONE fresh spacer.
     func resnapSpacerUsingLiveMainPosition(completion: (() -> Void)? = nil) {
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            completion?()
+            return
+        }
         lastResnapTime = CACurrentMediaTime()
         if let completion {
             pendingResnapCompletions.append(completion)
@@ -368,6 +395,17 @@ final class MenuBarHider: NSObject {
         resnapWorkItem?.cancel()
         isTemporarilyRevealed = false
 
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            _ = MacOS27MenuBarBackend.shared.syncWithSettings(temporarilyRevealed: false)
+            onHidingStateChanged?()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true) { _ in
+                    completion?()
+                }
+            }
+            return
+        }
+
         if normalHiddenSpacer == nil || forceResnap || hasSpacerDriftGap() {
             resnapSpacerUsingLiveMainPosition {
                 self.onHidingStateChanged?()
@@ -387,6 +425,19 @@ final class MenuBarHider: NSObject {
         autoHideTimer = nil
         resnapWorkItem?.cancel()
         isTemporarilyRevealed = true
+
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            _ = MacOS27MenuBarBackend.shared.syncWithSettings(temporarilyRevealed: true)
+            onHidingStateChanged?()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true)
+            }
+            let delay = seconds ?? AppSettings.shared.autoHideDelay
+            if delay > 0 {
+                scheduleAutoHide(after: delay)
+            }
+            return
+        }
 
         normalHiddenSpacer?.isVisible = false
         onHidingStateChanged?()
@@ -422,16 +473,21 @@ final class MenuBarHider: NSObject {
     }
 
     var mainStatusItemScreenFrame: NSRect? {
-        guard let cgRect = mainStatusItemCGFrame,
-              let primary = NSScreen.screens.first else {
-            return nil
+        if let cgRect = mainStatusItemCGFrame,
+           let primary = NSScreen.screens.first {
+            return NSRect(
+                x: cgRect.origin.x,
+                y: primary.frame.height - cgRect.origin.y - cgRect.height,
+                width: cgRect.width,
+                height: cgRect.height
+            )
         }
-        return NSRect(
-            x: cgRect.origin.x,
-            y: primary.frame.height - cgRect.origin.y - cgRect.height,
-            width: cgRect.width,
-            height: cgRect.height
-        )
+        // macOS 27 fallback: button.window.frame when CGS window list only returns unified MenuBarAgent host
+        if let winFrame = mainStatusItem?.button?.window?.frame,
+           winFrame.width > 8, winFrame.origin.x > 10 {
+            return winFrame
+        }
+        return nil
     }
 
     var knownMainWindowID: CGWindowID? {

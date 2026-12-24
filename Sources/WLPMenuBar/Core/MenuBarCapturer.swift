@@ -15,6 +15,7 @@ final class MenuBarCapturer {
     }
 
     private var cache: [CacheKey: NSImage] = [:]
+    private var bundleCache: [String: NSImage] = [:]
     private var blankWIDTimestamp: [CGWindowID: CFTimeInterval] = [:]
     private let cacheLock = NSLock()
 
@@ -66,9 +67,39 @@ final class MenuBarCapturer {
             ?? cache[CacheKey(windowID: windowID, isDark: !dark)]
     }
 
+    func cachedImage(forBundleID bundleID: String) -> NSImage? {
+        guard !bundleID.isEmpty else { return nil }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return bundleCache[bundleID]
+    }
+
+    /// Captures a crisp Retina menu bar slice at `rect` (CG coordinates) while an item is visible on-screen
+    /// (used on macOS 27+ where `MenuBarAgent` composites all items into a single unified window).
+    func captureVisibleScreenSlice(rect: CGRect, bundleID: String, windowID: CGWindowID) {
+        guard !bundleID.isEmpty, rect.width > 1, rect.height > 1 else { return }
+        guard PermissionManager.shared.fastHasScreenRecording else { return }
+        guard let createImg = createImageFn else { return }
+
+        let insetRect = rect.insetBy(dx: 0, dy: 1)
+        let targetRect = insetRect.width > 1 && insetRect.height > 1 ? insetRect : rect
+        guard let cgImage = createImg(targetRect, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution]),
+              cgImage.width > 0, cgImage.height > 0 else {
+            return
+        }
+
+        let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: targetRect.width, height: targetRect.height))
+        let dark = isMenuBarDark
+        cacheLock.lock()
+        bundleCache[bundleID] = nsImg
+        cache[CacheKey(windowID: windowID, isDark: dark)] = nsImg
+        cacheLock.unlock()
+    }
+
     func clearCache() {
         cacheLock.lock()
         cache.removeAll()
+        bundleCache.removeAll()
         blankWIDTimestamp.removeAll()
         cacheLock.unlock()
     }

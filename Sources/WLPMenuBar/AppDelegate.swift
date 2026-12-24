@@ -42,6 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppSettings.shared.flushNow()
         MenuBarTriggerMonitor.shared.stop()
         // Restore menu bar icons before quitting so nothing stays hidden!
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            MacOS27MenuBarBackend.shared.restoreAllOnQuit()
+        }
         if let spacer = MenuBarHider.shared.normalHiddenSpacer {
             NSStatusBar.system.removeStatusItem(spacer)
         }
@@ -154,6 +157,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func workspaceDidLaunchApp(_ notification: Notification) {
         let launchedBundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
+            if MacOS27MenuBarBackend.isMacOS27OrNewer {
+                _ = MacOS27MenuBarBackend.shared.syncWithSettings(
+                    temporarilyRevealed: MenuBarHider.shared.isTemporarilyRevealed
+                )
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true)
+                return
+            }
+
             MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
                 let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
                 MenuBarCapturer.shared.captureItems(hidden) {}

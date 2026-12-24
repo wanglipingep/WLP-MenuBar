@@ -145,7 +145,7 @@ cat > "$MANIFEST_PATH" <<JSON
   "downloadURL": "https://wanglp.cn:8081/wlp-menubar/download/WLP-MenuBar-$VERSION.dmg",
   "pageURL": "https://wanglp.cn:8081/wlp-menubar/",
   "sha256": "$SHA256_HEX",
-  "notes": "适配 macOS 27.3+「系统与 App 保护覆盖」（原辅助功能）授权流程：修复点击「去授权」后系统设置立刻抢焦遮挡原生授权弹窗导致误进「无项目」列表的问题。\n新增 macOS 27.3+ 权限设置页专属分步指引与「打开系统设置」「复制终端重置命令」快捷按钮，明确提示选择「控制整台 Mac 和所有 App」。\n补全 NSAccessibilityUsageDescription 与 NSAppleEventsUsageDescription 权限说明，并监听系统权限变更与窗口回到前台事件，授权后立即生效刷新。\n升级打包脚本支持 Universal（Apple 芯片 + Intel）通用二进制。"
+  "notes": "彻底重构 macOS 27+（含 macOS 27.3）菜单栏聚合与扫描后端：适配 MenuBarAgent 统一合成架构，解决运行中程序误显「无菜单栏图标」及占位条失效导致「显示 ↔ 聚合」无法隐藏的问题。\n新增 macOS 27 原生 trackedApplications 容器偏好隐藏/显示引擎（退出或重启自动完整恢复，绝不影响用户自行关闭的系统项）与并发 AXExtrasMenuBar 扫描。\n支持隐藏前自动采集高清菜单栏原图切片并在聚合栏回放原生左/右键点击，同时保留 macOS 13–26 全部现有能力无回归。"
 }
 JSON
 

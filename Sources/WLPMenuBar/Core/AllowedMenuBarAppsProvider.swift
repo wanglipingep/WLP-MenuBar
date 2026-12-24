@@ -96,18 +96,22 @@ final class AllowedMenuBarAppsProvider: ObservableObject {
 
             var i = 0
             while i + 1 < trackedArray.count {
+                let keyObj = trackedArray[i]
                 let valueDict = trackedArray[i + 1] as? [String: Any]
                 i += 2
                 guard let valueDict else { continue }
-                let isAllowed = (valueDict["isAllowed"] as? Bool) ?? true
-                guard isAllowed else { continue }
 
+                let keyBundleID = TrackedApplicationsCodec.bundleID(ofKey: keyObj)
                 let locDict = valueDict["location"] as? [String: Any]
-                let primaryID = extractBundleID(from: locDict)
+                let primaryID = extractBundleID(from: locDict) ?? keyBundleID
                 let itemLocs = valueDict["menuItemLocations"] as? [[String: Any]] ?? []
                 let itemIDs = itemLocs.compactMap { extractBundleID(from: $0) }
                 guard let primary = primaryID ?? itemIDs.first else { continue }
                 if primary == myBundleID || itemIDs.contains(myBundleID) { continue }
+
+                let isAllowed = (valueDict["isAllowed"] as? Bool) ?? true
+                let isManagedByWLP = MacOS27MenuBarBackend.shared.isRecordedDisallowed(bundleID: primary, itemIDs: itemIDs)
+                guard isAllowed || isManagedByWLP else { continue }
 
                 rawPairs.append((primary, itemIDs, isAllowed))
             }

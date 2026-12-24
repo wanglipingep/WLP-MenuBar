@@ -43,6 +43,11 @@ final class MenuBarClicker {
     // MARK: - Click Item from Aggregate Panel
 
     func clickItem(_ item: MenuBarItemInfo, rightClick: Bool = false) {
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            clickItemMacOS27(item, rightClick: rightClick)
+            return
+        }
+
         let screens = NSScreen.screens
         let primaryH = screens.first?.frame.height ?? 0
         let screen = screens.first(where: { abs((primaryH - $0.frame.maxY) - item.frame.origin.y) <= 12 })
@@ -102,6 +107,11 @@ final class MenuBarClicker {
     }
 
     func moveItems(_ items: [MenuBarItemInfo], toVisible: Bool, completion: @escaping (Bool) -> Void) {
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            moveItemsMacOS27(items, toVisible: toVisible, completion: completion)
+            return
+        }
+
         guard !items.isEmpty else {
             DispatchQueue.main.async { completion(false) }
             return
@@ -512,6 +522,105 @@ final class MenuBarClicker {
     private func clearDragPasteboard() {
         DispatchQueue.main.async {
             NSPasteboard(name: .drag).clearContents()
+        }
+    }
+
+    // MARK: - macOS 27+ Native MenuBarAgent Click & Show/Hide
+
+    private func moveItemsMacOS27(_ items: [MenuBarItemInfo], toVisible: Bool, completion: @escaping (Bool) -> Void) {
+        moveQueue.async {
+            self.setMoving(true)
+
+            // Snapshot crisp Retina icon slices before hiding so the Floating Aggregation Bar keeps native icons
+            if !toVisible {
+                for item in items where item.isOnScreen && item.frame.width > 1 && item.frame.height > 1 {
+                    MenuBarCapturer.shared.captureVisibleScreenSlice(
+                        rect: item.frame,
+                        bundleID: item.bundleIdentifier,
+                        windowID: item.windowID
+                    )
+                }
+            }
+
+            let ok = MacOS27MenuBarBackend.shared.syncWithSettings(
+                temporarilyRevealed: MenuBarHider.shared.isTemporarilyRevealed
+            )
+
+            self.setMoving(false)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                MenuBarScanner.shared.scanAsync(forceReloadApps: true) { _ in
+                    completion(ok)
+                }
+            }
+        }
+    }
+
+    private func clickItemMacOS27(_ item: MenuBarItemInfo, rightClick: Bool) {
+        let backend = MacOS27MenuBarBackend.shared
+        let bundleID = item.bundleIdentifier
+        let wasHidden = item.isAggregatedHidden || !item.isOnScreen
+
+        if wasHidden && !bundleID.isEmpty {
+            backend.temporarilyRevealSingleApp(
+                bundleID: bundleID,
+                autoHideAfter: AppSettings.shared.autoHideDelay
+            )
+        }
+
+        moveQueue.async {
+            var found: (element: AXUIElement, frame: CGRect)?
+            let maxAttempts = wasHidden ? 25 : 2
+            for _ in 0..<maxAttempts {
+                if let hit = backend.findFirstAXElement(for: bundleID) {
+                    found = hit
+                    break
+                }
+                usleep(55_000)
+            }
+
+            guard let target = found else {
+                self.logger.warning("clickItemMacOS27: could not locate AX element for \(bundleID, privacy: .public)")
+                return
+            }
+
+            // Refresh Retina slice while visible
+            MenuBarCapturer.shared.captureVisibleScreenSlice(
+                rect: target.frame,
+                bundleID: bundleID,
+                windowID: item.windowID
+            )
+
+            if !rightClick {
+                if AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success {
+                    return
+                }
+            }
+
+            // Fallback (or right-click): real HID mouse click at the item's live AX frame center
+            let point = CGPoint(x: target.frame.midX, y: target.frame.midY)
+            let savedCursor = CGEvent(source: nil)?.location
+            let source = CGEventSource(stateID: .hidSystemState)
+            let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
+            let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
+            let button: CGMouseButton = rightClick ? .right : .left
+
+            CGWarpMouseCursorPosition(point)
+            usleep(12_000)
+
+            if let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button) {
+                down.setIntegerValueField(.mouseEventClickState, value: 1)
+                down.post(tap: .cghidEventTap)
+            }
+            usleep(20_000)
+            if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
+                up.setIntegerValueField(.mouseEventClickState, value: 1)
+                up.post(tap: .cghidEventTap)
+            }
+            if let savedCursor {
+                usleep(25_000)
+                CGWarpMouseCursorPosition(savedCursor)
+            }
         }
     }
 }

@@ -824,6 +824,15 @@ private struct UnifiedAppLayoutRow: View {
         let stableIDs = liveItems.map { $0.stableIdentifier }
         settings.setLayoutMode(mode, for: primaryBundleID, stableIdentifiers: stableIDs)
 
+        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+            state.pendingModeByBundleID[primaryBundleID] = mode
+            let wantsVisible = (mode == .alwaysVisible)
+            MenuBarClicker.shared.moveItems(liveItems, toVisible: wantsVisible) { _ in
+                state.pendingModeByBundleID.removeValue(forKey: primaryBundleID)
+            }
+            return
+        }
+
         guard !liveItems.isEmpty else { return }
 
         switch mode {
@@ -957,6 +966,21 @@ struct PermissionsPane: View {
                             }
                         ) {
                             permissions.requestAccessibility()
+                        }
+
+                        if MacOS27MenuBarBackend.isMacOS27OrNewer {
+                            Divider()
+                            PermissionRow(
+                                title: "菜单栏配置读写权限（macOS 27）",
+                                subtitle: "用于通过系统原生「允许在菜单栏显示」开关控制图标显示与聚合隐藏",
+                                granted: MacOS27MenuBarBackend.shared.isContainerAvailable,
+                                primaryLabel: "去授权"
+                            ) {
+                                MacOS27MenuBarBackend.shared.requestContainerAccess()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                    permissions.refresh()
+                                }
+                            }
                         }
                     }
                 }
