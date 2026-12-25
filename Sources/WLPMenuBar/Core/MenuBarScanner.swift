@@ -581,18 +581,6 @@ final class MenuBarScanner: ObservableObject {
                 emittedHiddenBundleIDs.insert(axItem.canonicalBundleID)
             }
 
-            // ONLY snapshot top menu bar pixels while the icon is genuinely visible on-screen!
-            if !isHidden && !axItem.isSystemItem
-                && axItem.frame.width > 1 && axItem.frame.height > 1
-                && axItem.frame.minX >= ctx.target.frame.minX - 2
-                && axItem.frame.maxX <= ctx.target.frame.maxX + 2 {
-                MenuBarCapturer.shared.captureVisibleScreenSlice(
-                    rect: axItem.frame,
-                    bundleID: axItem.canonicalBundleID,
-                    windowID: axItem.windowID
-                )
-            }
-
             let titlePart = axItem.title.isEmpty ? "Item-0" : axItem.title
             let ownerPart = axItem.canonicalBundleID.isEmpty ? axItem.ownerName : axItem.canonicalBundleID
             let stableID = "\(titlePart) >>> \(ownerPart)"
@@ -600,8 +588,6 @@ final class MenuBarScanner: ObservableObject {
             let isForever = (savedMode == .foreverHidden)
                 || foreverSet.contains(stableID)
                 || foreverSet.contains(axItem.canonicalBundleID)
-            let captured = MenuBarCapturer.shared.cachedImage(forBundleID: axItem.canonicalBundleID)
-                ?? MenuBarCapturer.shared.cachedImage(for: axItem.windowID)
 
             items.append(MenuBarItemInfo(
                 windowID: axItem.windowID,
@@ -615,7 +601,7 @@ final class MenuBarScanner: ObservableObject {
                 isOnScreen: !isHidden,
                 isAggregatedHidden: isHidden,
                 isForeverHidden: isForever,
-                capturedImage: captured,
+                capturedImage: nil,
                 appIcon: axItem.appIcon
             ))
         }
@@ -654,8 +640,6 @@ final class MenuBarScanner: ObservableObject {
                     ?? 0
                 let isForever = (savedMode == .foreverHidden) || foreverSet.contains(app.primaryBundleID)
                 let wid = MacOS27MenuBarBackend.syntheticWindowID(bundleID: app.primaryBundleID, index: 0)
-                let cachedImg = MenuBarCapturer.shared.cachedImage(forBundleID: app.primaryBundleID)
-                    ?? MenuBarCapturer.shared.cachedImage(for: wid)
 
                 items.append(MenuBarItemInfo(
                     windowID: wid,
@@ -667,7 +651,7 @@ final class MenuBarScanner: ObservableObject {
                     isOnScreen: false,
                     isAggregatedHidden: true,
                     isForeverHidden: isForever,
-                    capturedImage: cachedImg,
+                    capturedImage: nil,
                     appIcon: app.appIcon
                 ))
             }
@@ -680,7 +664,6 @@ final class MenuBarScanner: ObservableObject {
                       let running = runningByBID[bid] else { continue }
                 seenVisibleOrHiddenBundleIDs.insert(bid)
                 let wid = MacOS27MenuBarBackend.syntheticWindowID(bundleID: bid, index: 0)
-                let cachedImg = MenuBarCapturer.shared.cachedImage(forBundleID: bid)
                 items.append(MenuBarItemInfo(
                     windowID: wid,
                     ownerPID: running.processIdentifier,
@@ -691,7 +674,7 @@ final class MenuBarScanner: ObservableObject {
                     isOnScreen: false,
                     isAggregatedHidden: true,
                     isForeverHidden: mode == .foreverHidden,
-                    capturedImage: cachedImg,
+                    capturedImage: nil,
                     appIcon: running.icon
                 ))
             }

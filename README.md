@@ -130,7 +130,7 @@
 
 ## 📦 下载与安装
 
-1. 前往 [**GitHub Releases 页面**](https://github.com/wanglipingep/WLP-MenuBar/releases/latest) 下载最新的 `WLP-MenuBar-1.2.5.dmg`。
+1. 前往 [**GitHub Releases 页面**](https://github.com/wanglipingep/WLP-MenuBar/releases/latest) 下载最新的 `WLP-MenuBar-1.2.6.dmg`。
 2. 双击打开 DMG，将左侧 **`WLP MenuBar.app`** 拖入右侧 **`Applications（应用程序）`** 文件夹（覆盖升级自动保留所有配置）。
 3. 在「应用程序」或聚焦搜索（Spotlight）中打开 **WLP MenuBar**。
 4. 首次运行按「权限设置」页引导开启两项系统权限即可完整体验：
@@ -156,12 +156,15 @@ cd WLP-MenuBar
 ./scripts/package_dmg.sh
 ```
 
-打包产物位于 `build/WLP-MenuBar-1.2.5.dmg`（并同步生成官网更新清单 `build/latest.json`）。
+打包产物位于 `build/WLP-MenuBar-1.2.6.dmg`（并同步生成官网更新清单 `build/latest.json`）。
 
 ---
 
 ## 📝 更新日志（Changelog）
 
+- **v1.2.6**（2026-12-25）：彻底修复顶部菜单栏紫色屏幕录制隐私指示图标常驻不消失的问题：
+  - macOS 27+ 全面移除 `CGWindowListCreateImage` 顶栏切片与合成窗口采集，改用零录屏开销的应用原生高清图标与硬件磨砂玻璃外观，不再触发 `replayd` 指示灯，也不再需要开启屏幕录制权限。
+  - macOS 13–26 移除未使用的 `ScreenCaptureKit` 链接、后台切屏/启停截屏与 120 秒全屏采色，延长空白窗口负缓存至 10 分钟，并新增「仅使用应用原生图标（彻底不触发系统录屏指示图标）」可选开关。
 - **v1.2.5**（2026-12-24）：完整重构 **macOS 27+（含 27.3 `MenuBarAgent` 架构）** 原生聚合与扫描后端：
   - 新增原生 `trackedApplications` 容器偏好显示/隐藏引擎与并发 `AXExtrasMenuBar` 扫描，解决运行中应用误显「无菜单栏图标」、部分原生 AppKit/Qt 应用（如千问、腾讯会议）点击聚合后布局仍显示「显示」及聚合栏漏显图标的问题；退出或重启自动恢复所有已隐藏应用。
   - 修复 macOS 27.3 切换菜单栏图标间隙时触发 `MenuBarAgent` 重启导致的黑屏闪烁与假回弹；双域（`CurrentHost` + `AnyHost`）写入并在启动/唤醒时自动守护防丢失，新增安全的「重启应用生效」快捷操作，同时完整兼容 macOS 13–26。

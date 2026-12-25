@@ -531,17 +531,6 @@ final class MenuBarClicker {
         moveQueue.async {
             self.setMoving(true)
 
-            // Snapshot crisp Retina icon slices before hiding so the Floating Aggregation Bar keeps native icons
-            if !toVisible {
-                for item in items where item.isOnScreen && item.frame.width > 1 && item.frame.height > 1 {
-                    MenuBarCapturer.shared.captureVisibleScreenSlice(
-                        rect: item.frame,
-                        bundleID: item.bundleIdentifier,
-                        windowID: item.windowID
-                    )
-                }
-            }
-
             let ok = MacOS27MenuBarBackend.shared.syncWithSettings(
                 temporarilyRevealed: MenuBarHider.shared.isTemporarilyRevealed
             )
@@ -583,13 +572,6 @@ final class MenuBarClicker {
                 self.logger.warning("clickItemMacOS27: could not locate AX element for \(bundleID, privacy: .public)")
                 return
             }
-
-            // Refresh Retina slice while visible
-            MenuBarCapturer.shared.captureVisibleScreenSlice(
-                rect: target.frame,
-                bundleID: bundleID,
-                windowID: item.windowID
-            )
 
             if !rightClick {
                 if AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success {

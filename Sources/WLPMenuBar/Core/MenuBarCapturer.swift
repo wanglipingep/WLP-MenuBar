@@ -1,11 +1,13 @@
 import Cocoa
 import CoreGraphics
 
-/// Ultra-lightweight Retina icon capturer & menu bar background color sampler.
-/// - ZERO ScreenCaptureKit / ReplayKit / CoreMedia overhead (eliminates ~150MB memory bloat, audio clock creation, and RPDaemon wakeups!).
-/// - ZERO `TCCAccessRequest() IPC` spam (reads cached `PermissionManager.shared.fastHasScreenRecording`).
-/// - Captures both on-screen and off-screen (`x = -4135`) status item windows in < 0.4ms each via `CGWindowListCreateImageFromArray`.
-/// - Caches negative/blank windows with TTL and prunes dead windowIDs so RAM stays minimal forever.
+/// Ultra-lightweight Retina icon capturer with strict privacy-indicator hygiene.
+/// - ZERO `ScreenCaptureKit` / `ReplayKit` / full-screen `CGWindowListCreateImage` calls!
+/// - On macOS 27+ (or when `useAppIconsOnlyInPanel` is enabled): performs **ZERO** CoreGraphics pixel captures,
+///   so Apple's purple Screen Recording indicator pill (`replayd`) NEVER appears!
+/// - On macOS 13–26 (when live status-item thumbnails are enabled): lazily captures ONLY uncached hidden status-item
+///   windows via `CGWindowListCreateImageFromArray` when the Aggregation Bar opens (never on background app/Space events),
+///   with a 10-minute blank-window negative cache to prevent periodic indicator re-triggers.
 final class MenuBarCapturer {
     static let shared = MenuBarCapturer()
 
@@ -15,13 +17,11 @@ final class MenuBarCapturer {
     }
 
     private var cache: [CacheKey: NSImage] = [:]
-    private var bundleCache: [String: NSImage] = [:]
     private var blankWIDTimestamp: [CGWindowID: CFTimeInterval] = [:]
     private let cacheLock = NSLock()
 
     private let captureQueue = DispatchQueue(label: "com.wlp.menubar.capturer", qos: .utility)
     private var isCapturing = false
-    private var lastColorSampleTime: CFTimeInterval = 0
 
     private typealias CGWindowListCreateImageFromArrayFunc = @convention(c) (
         CGRect,
@@ -29,15 +29,7 @@ final class MenuBarCapturer {
         CGWindowImageOption
     ) -> CGImage?
 
-    private typealias CGWindowListCreateImageFunc = @convention(c) (
-        CGRect,
-        CGWindowListOption,
-        CGWindowID,
-        CGWindowImageOption
-    ) -> CGImage?
-
     private let createImageFromArrayFn: CGWindowListCreateImageFromArrayFunc?
-    private let createImageFn: CGWindowListCreateImageFunc?
 
     private init() {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -45,11 +37,6 @@ final class MenuBarCapturer {
             createImageFromArrayFn = unsafeBitCast(sym, to: CGWindowListCreateImageFromArrayFunc.self)
         } else {
             createImageFromArrayFn = nil
-        }
-        if let sym = dlsym(rtldDefault, "CGWindowListCreateImage") {
-            createImageFn = unsafeBitCast(sym, to: CGWindowListCreateImageFunc.self)
-        } else {
-            createImageFn = nil
         }
     }
 
@@ -59,7 +46,23 @@ final class MenuBarCapturer {
         return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
+    /// Adaptive frosted glass tint derived purely from system appearance (ZERO screen capture calls!).
+    func refreshAppearanceBasedMenuBarColor() {
+        let dark = isMenuBarDark
+        let adaptive = dark
+            ? CodableRGBA(red: 0.10, green: 0.12, blue: 0.16, alpha: 0.52)
+            : CodableRGBA(red: 0.96, green: 0.97, blue: 0.99, alpha: 0.56)
+        DispatchQueue.main.async {
+            if AppSettings.shared.sampledMenuBarColor != adaptive {
+                AppSettings.shared.sampledMenuBarColor = adaptive
+            }
+        }
+    }
+
     func cachedImage(for windowID: CGWindowID) -> NSImage? {
+        if MacOS27MenuBarBackend.isMacOS27OrNewer || AppSettings.shared.useAppIconsOnlyInPanel {
+            return nil
+        }
         cacheLock.lock()
         defer { cacheLock.unlock() }
         let dark = isMenuBarDark
@@ -67,39 +70,9 @@ final class MenuBarCapturer {
             ?? cache[CacheKey(windowID: windowID, isDark: !dark)]
     }
 
-    func cachedImage(forBundleID bundleID: String) -> NSImage? {
-        guard !bundleID.isEmpty else { return nil }
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        return bundleCache[bundleID]
-    }
-
-    /// Captures a crisp Retina menu bar slice at `rect` (CG coordinates) while an item is visible on-screen
-    /// (used on macOS 27+ where `MenuBarAgent` composites all items into a single unified window).
-    func captureVisibleScreenSlice(rect: CGRect, bundleID: String, windowID: CGWindowID) {
-        guard !bundleID.isEmpty, rect.width > 1, rect.height > 1 else { return }
-        guard PermissionManager.shared.fastHasScreenRecording else { return }
-        guard let createImg = createImageFn else { return }
-
-        let insetRect = rect.insetBy(dx: 0, dy: 1)
-        let targetRect = insetRect.width > 1 && insetRect.height > 1 ? insetRect : rect
-        guard let cgImage = createImg(targetRect, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution]),
-              cgImage.width > 0, cgImage.height > 0 else {
-            return
-        }
-
-        let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: targetRect.width, height: targetRect.height))
-        let dark = isMenuBarDark
-        cacheLock.lock()
-        bundleCache[bundleID] = nsImg
-        cache[CacheKey(windowID: windowID, isDark: dark)] = nsImg
-        cacheLock.unlock()
-    }
-
     func clearCache() {
         cacheLock.lock()
         cache.removeAll()
-        bundleCache.removeAll()
         blankWIDTimestamp.removeAll()
         cacheLock.unlock()
     }
@@ -116,6 +89,15 @@ final class MenuBarCapturer {
     }
 
     func captureItems(_ items: [MenuBarItemInfo], forceRefresh: Bool = false, completion: @escaping () -> Void) {
+        refreshAppearanceBasedMenuBarColor()
+
+        // On macOS 27+ (MenuBarAgent unified host) OR when user opts into zero-capture app icons,
+        // NEVER invoke any CoreGraphics pixel capture API — keeps the system Screen Recording indicator 100% off!
+        if MacOS27MenuBarBackend.isMacOS27OrNewer || AppSettings.shared.useAppIconsOnlyInPanel {
+            DispatchQueue.main.async { completion() }
+            return
+        }
+
         guard PermissionManager.shared.fastHasScreenRecording else {
             DispatchQueue.main.async { completion() }
             return
@@ -123,19 +105,19 @@ final class MenuBarCapturer {
 
         let dark = isMenuBarDark
         let now = CACurrentMediaTime()
-        let autoColorMode = (AppSettings.shared.panelBackgroundStyle == .autoMenuBar)
-        let needsColorSample = autoColorMode && (forceRefresh || (now - lastColorSampleTime) > 120.0)
 
+        // Filter out synthetic windowIDs (0x7000_0000+) and already-cached / recently-blank windows
+        let realItems = items.filter { $0.windowID > 0 && $0.windowID < 0x7000_0000 }
         let targets: [MenuBarItemInfo]
         if forceRefresh {
-            targets = items
+            targets = realItems
         } else {
             cacheLock.lock()
-            targets = items.filter { item in
+            targets = realItems.filter { item in
                 if cache[CacheKey(windowID: item.windowID, isDark: dark)] != nil {
                     return false
                 }
-                if let blankAt = blankWIDTimestamp[item.windowID], (now - blankAt) < 45.0 {
+                if let blankAt = blankWIDTimestamp[item.windowID], (now - blankAt) < 600.0 {
                     return false
                 }
                 return true
@@ -143,7 +125,7 @@ final class MenuBarCapturer {
             cacheLock.unlock()
         }
 
-        if targets.isEmpty && !needsColorSample {
+        if targets.isEmpty {
             DispatchQueue.main.async { completion() }
             return
         }
@@ -157,21 +139,6 @@ final class MenuBarCapturer {
         isCapturing = true
         cacheLock.unlock()
 
-        // Snapshot color sample rect on main thread if needed (< 0.02ms)
-        var sampleRect: CGRect?
-        if needsColorSample {
-            let grabRect = {
-                guard let screen = NSScreen.screenWithMouse() ?? NSScreen.main ?? NSScreen.screens.first,
-                      let primary = NSScreen.screens.first else { return }
-                let cgTop = primary.frame.height - screen.frame.maxY
-                let mbH = screen.menuBarHeight
-                let blank = MenuBarScanner.shared.blankMenuBarInterval(on: screen)
-                let sampleX = blank.map { ($0.lowerBound + $0.upperBound) / 2.0 } ?? (screen.frame.minX + screen.frame.width * 0.42)
-                sampleRect = CGRect(x: max(screen.frame.minX + 20, sampleX - 12), y: cgTop + max(2, mbH * 0.25), width: 24, height: max(4, mbH * 0.5))
-            }
-            if Thread.isMainThread { grabRect() } else { DispatchQueue.main.sync(execute: grabRect) }
-        }
-
         captureQueue.async {
             defer {
                 self.cacheLock.lock()
@@ -180,7 +147,7 @@ final class MenuBarCapturer {
             }
 
             var capturedAny = false
-            let activeSet = Set(items.map { $0.windowID })
+            let activeSet = Set(realItems.map { $0.windowID })
             self.pruneDeadWindowsIfNeeded(activeWIDs: activeSet)
 
             for item in targets {
@@ -199,20 +166,7 @@ final class MenuBarCapturer {
                 }
             }
 
-            var sampledColor: CodableRGBA?
-            if let rect = sampleRect,
-               let fn = self.createImageFn,
-               let strip = fn(rect, [.optionOnScreenOnly], kCGNullWindowID, [.nominalResolution]) {
-                sampledColor = self.averageColor(of: strip)
-                if sampledColor != nil {
-                    self.lastColorSampleTime = now
-                }
-            }
-
             DispatchQueue.main.async {
-                if let sampledColor, AppSettings.shared.sampledMenuBarColor != sampledColor {
-                    AppSettings.shared.sampledMenuBarColor = sampledColor
-                }
                 if capturedAny {
                     MenuBarScanner.shared.scanAsync()
                 }
@@ -230,35 +184,6 @@ final class MenuBarCapturer {
         }
         guard let cfArray else { return nil }
         return fn(.null, cfArray, [.boundsIgnoreFraming, .bestResolution])
-    }
-
-    private func averageColor(of img: CGImage) -> CodableRGBA? {
-        let w = min(max(1, img.width), 24)
-        let h = min(max(1, img.height), 12)
-        let bytesPerRow = w * 4
-        var buffer = [UInt8](repeating: 0, count: bytesPerRow * h)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &buffer,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var rSum = 0.0, gSum = 0.0, bSum = 0.0
-        let count = Double(w * h)
-        for i in stride(from: 0, to: buffer.count, by: 4) {
-            rSum += Double(buffer[i]) / 255.0
-            gSum += Double(buffer[i + 1]) / 255.0
-            bSum += Double(buffer[i + 2]) / 255.0
-        }
-        guard count > 0 else { return nil }
-        return CodableRGBA(red: rSum / count, green: gSum / count, blue: bSum / count, alpha: 0.90)
     }
 
     private func isNearlyEmpty(_ image: CGImage?) -> Bool {

@@ -14,18 +14,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start global triggers (blank-space click & 0.5s hover, < 1µs early-exit)
         MenuBarTriggerMonitor.shared.start()
 
-        // Initial async scan & hidden-only icon capture after status items settle
-        // (NO wasteful 30s background timer — scans run purely event-driven & on-demand in < 0.3ms!)
+        // Initial async scan after status items settle
+        // (NO wasteful 30s background timer & NO proactive screen capture that triggers macOS's purple recording pill!)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-                MenuBarCapturer.shared.captureItems(hidden) {}
-            }
+            MenuBarCapturer.shared.refreshAppearanceBasedMenuBarColor()
+            MenuBarScanner.shared.scanAsync(forceReloadApps: true)
         }
 
         // Show preferences window on launch so double-clicking the app gives immediate visual feedback
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            if !PermissionManager.shared.hasAccessibility || !PermissionManager.shared.hasScreenRecording {
+            let needsScreenRec = !MacOS27MenuBarBackend.isMacOS27OrNewer && !AppSettings.shared.useAppIconsOnlyInPanel
+            if !PermissionManager.shared.hasAccessibility || (needsScreenRec && !PermissionManager.shared.hasScreenRecording) {
                 PreferencesWindowController.shared.show(tab: .permissions)
             } else {
                 PreferencesWindowController.shared.show(tab: .general)
@@ -166,9 +165,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-                MenuBarCapturer.shared.captureItems(hidden) {}
-
                 guard let bid = launchedBundleID else { return }
                 let canonicalID = AllowedMenuBarAppsProvider.shared.canonicalApp(for: bid)?.primaryBundleID ?? bid
                 guard let desired = AppSettings.shared.savedLayoutMode(for: canonicalID) else { return }
@@ -186,10 +182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func workspaceDidChange() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            MenuBarScanner.shared.scanAsync { items in
-                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-                MenuBarCapturer.shared.captureItems(hidden) {}
-            }
+            MenuBarCapturer.shared.refreshAppearanceBasedMenuBarColor()
+            MenuBarScanner.shared.scanAsync()
         }
     }
 

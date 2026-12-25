@@ -230,6 +230,7 @@ private struct PersistedSettingsSnapshot: Codable {
     var customPanelColor: CodableRGBA
     var customPanelOpacity: Double
     var showSystemItemsInLayout: Bool
+    var useAppIconsOnlyInPanel: Bool?
     var foreverHiddenIDs: [String]
     var itemLayoutModes: [String: String]
 }
@@ -262,6 +263,7 @@ final class AppSettings: ObservableObject {
         static let customPanelColor = "wlp.customPanelColor"
         static let customPanelOpacity = "wlp.customPanelOpacity"
         static let showSystemItemsInLayout = "wlp.showSystemItemsInLayout"
+        static let useAppIconsOnlyInPanel = "wlp.useAppIconsOnlyInPanel"
         static let foreverHiddenIDs = "wlp.foreverHiddenIDs"
         static let itemLayoutModes = "wlp.itemLayoutModes"
     }
@@ -368,6 +370,18 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var useAppIconsOnlyInPanel: Bool {
+        didSet {
+            guard !isBootstrapping else { return }
+            defaults.set(useAppIconsOnlyInPanel, forKey: Keys.useAppIconsOnlyInPanel)
+            scheduleSaveSnapshot()
+            if useAppIconsOnlyInPanel {
+                MenuBarCapturer.shared.clearCache()
+            }
+            MenuBarScanner.shared.scanAsync()
+        }
+    }
+
     @Published var foreverHiddenIDs: Set<String> {
         didSet {
             guard !isBootstrapping else { return }
@@ -441,6 +455,11 @@ final class AppSettings: ObservableObject {
         self.showSystemItemsInLayout = defaults.object(forKey: Keys.showSystemItemsInLayout) as? Bool
             ?? snapshot?.showSystemItemsInLayout
             ?? false
+
+        let defaultAppIconsOnly = MacOS27MenuBarBackend.isMacOS27OrNewer
+        self.useAppIconsOnlyInPanel = defaults.object(forKey: Keys.useAppIconsOnlyInPanel) as? Bool
+            ?? snapshot?.useAppIconsOnlyInPanel
+            ?? defaultAppIconsOnly
 
         let savedForever = defaults.stringArray(forKey: Keys.foreverHiddenIDs)
             ?? snapshot?.foreverHiddenIDs
@@ -536,6 +555,7 @@ final class AppSettings: ObservableObject {
             customPanelColor: customPanelColor,
             customPanelOpacity: customPanelOpacity,
             showSystemItemsInLayout: showSystemItemsInLayout,
+            useAppIconsOnlyInPanel: useAppIconsOnlyInPanel,
             foreverHiddenIDs: Array(foreverHiddenIDs),
             itemLayoutModes: itemLayoutModes.mapValues { $0.rawValue }
         )

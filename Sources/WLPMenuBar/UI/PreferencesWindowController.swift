@@ -64,10 +64,7 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         }
 
         PermissionManager.shared.refresh()
-        MenuBarScanner.shared.scanAsync(forceReloadApps: tab == .layout) { items in
-            let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-            MenuBarCapturer.shared.captureItems(hidden) {}
-        }
+        MenuBarScanner.shared.scanAsync(forceReloadApps: tab == .layout)
 
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -172,14 +169,14 @@ struct PreferencesRootView: View {
                     SidebarTabButton(
                         tab: tab,
                         isSelected: state.selectedTab == tab,
-                        showWarningDot: tab == .permissions && (!permissions.hasAccessibility || !permissions.hasScreenRecording)
+                        showWarningDot: tab == .permissions && (
+                            !permissions.hasAccessibility
+                            || (!MacOS27MenuBarBackend.isMacOS27OrNewer && !settings.useAppIconsOnlyInPanel && !permissions.hasScreenRecording)
+                        )
                     ) {
                         state.selectedTab = tab
                         if tab == .layout {
-                            MenuBarScanner.shared.scanAsync(forceReloadApps: true) { items in
-                                let hidden = items.filter { $0.isAggregatedHidden && !$0.isForeverHidden }
-                                MenuBarCapturer.shared.captureItems(hidden) {}
-                            }
+                            MenuBarScanner.shared.scanAsync(forceReloadApps: true)
                         }
                     }
                 }
@@ -484,9 +481,23 @@ struct GeneralSettingsPane: View {
                                         }
                                     }
 
-                                    Text("*「自动跟随系统菜单栏」会实时采样顶部菜单栏底色，确保白色/深色图标都清晰可见")
+                                    Text("*「自动跟随系统菜单栏」自动匹配系统深浅磨砂玻璃（不触发系统屏幕录制指示图标）")
                                         .font(.system(size: 11))
                                         .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            if !MacOS27MenuBarBackend.isMacOS27OrNewer {
+                                GridRow {
+                                    Text("聚合栏图标:")
+                                        .gridColumnAlignment(.trailing)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Toggle("仅使用应用原生图标（彻底不触发系统录屏指示图标）", isOn: $settings.useAppIconsOnlyInPanel)
+                                            .toggleStyle(.checkbox)
+                                        Text("*取消勾选后将在展开聚合栏时按需截取原菜单栏小图标（macOS 系统会短暂显示录屏提示）")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
@@ -979,21 +990,27 @@ struct PermissionsPane: View {
                     title: "权限设置"
                 )
 
-                Text("WLP MenuBar 需要以下两项系统权限才能在聚合模式下截取隐藏图标、识别应用归属并触发原生菜单点击：")
+                Text(
+                    MacOS27MenuBarBackend.isMacOS27OrNewer
+                        ? "WLP MenuBar 在 macOS 27+ 采用原生应用图标与 MenuBarAgent 开关，无需屏幕录制权限（不会触发系统录屏指示图标），仅需以下权限："
+                        : "WLP MenuBar 需要以下系统权限才能在聚合模式下识别应用归属、触发原生菜单点击及截取隐藏图标："
+                )
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
 
                 SettingsCard {
                     VStack(spacing: 16) {
-                        PermissionRow(
-                            title: "屏幕录制权限",
-                            subtitle: "用于采集隐藏菜单栏图标的清晰截图，在悬浮聚合菜单栏中展示",
-                            granted: permissions.hasScreenRecording
-                        ) {
-                            permissions.requestScreenRecording()
-                        }
+                        if !MacOS27MenuBarBackend.isMacOS27OrNewer {
+                            PermissionRow(
+                                title: "屏幕录制权限",
+                                subtitle: "用于按需采集隐藏菜单栏图标截图（若在通用设置开启「仅使用应用原生图标」则无需此权限）",
+                                granted: permissions.hasScreenRecording
+                            ) {
+                                permissions.requestScreenRecording()
+                            }
 
-                        Divider()
+                            Divider()
+                        }
 
                         PermissionRow(
                             title: isOS27_3 ? "系统与 App 保护覆盖（原辅助功能）" : "辅助功能权限",

@@ -145,7 +145,7 @@ cat > "$MANIFEST_PATH" <<JSON
   "downloadURL": "https://wanglp.cn:8081/wlp-menubar/download/WLP-MenuBar-$VERSION.dmg",
   "pageURL": "https://wanglp.cn:8081/wlp-menubar/",
   "sha256": "$SHA256_HEX",
-  "notes": "修复 macOS 27.3 切换菜单栏图标间隙时触发 MenuBarAgent 重启导致 4 秒黑屏闪烁并看似回弹的问题：macOS 27+ 不再重启 MenuBarAgent，保持顶栏稳定，并新增启动/唤醒时自动守护 CurrentHost 间隙配置防止重启丢失。\n新增「重启应用生效」安全重启选项：可一键安全重启轻量后台菜单栏应用与 WLP MenuBar（自动跳过微信/浏览器/IDE/会议等前台软件），让第三方应用新间隙立即生效；同时清晰说明 macOS 27+ 系统内置图标（Wi-Fi/电池/时钟等）由系统固定间距。\n完整保留 macOS 13–26 控制中心实时刷新能力与 macOS 27.3 聚合栏/布局状态修复。"
+  "notes": "彻底修复顶部菜单栏紫色屏幕录制指示图标常驻不消失的问题：\n1. macOS 27+ 全面移除 CGWindowListCreateImage 顶栏截图与合成窗口采集，改用零录屏开销的应用原生高清图标与系统原生磨砂外观，不再触发 replayd 屏幕录制指示灯，也不再要求开启屏幕录制权限。\n2. macOS 13–26 移除后台切屏/应用启停与每 120 秒全屏采色触发的录屏调用，移除未使用的 ScreenCaptureKit 链接，延长空白窗口负缓存至 10 分钟，并新增「聚合栏仅使用应用原生图标（彻底不触发系统录屏指示图标）」可选开关。"
 }
 JSON
 

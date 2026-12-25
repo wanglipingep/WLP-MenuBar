@@ -252,8 +252,10 @@ struct AggregatePanelRootView: View {
     private var resolvedTint: Color {
         switch settings.panelBackgroundStyle {
         case .autoMenuBar:
-            let c = settings.sampledMenuBarColor
-            return Color(.sRGB, red: c.red, green: c.green, blue: c.blue, opacity: 0.86)
+            let dark = MenuBarCapturer.shared.isMenuBarDark
+            return dark
+                ? Color(.sRGB, red: 0.10, green: 0.12, blue: 0.16, opacity: 0.54)
+                : Color(.sRGB, red: 0.96, green: 0.97, blue: 0.99, opacity: 0.58)
         case .darkFrosted:
             return Color(.sRGB, red: 0.11, green: 0.13, blue: 0.18, opacity: 0.86)
         case .lightFrosted:
@@ -267,7 +269,7 @@ struct AggregatePanelRootView: View {
     private var isDarkBackground: Bool {
         switch settings.panelBackgroundStyle {
         case .autoMenuBar:
-            return settings.sampledMenuBarColor.isDark
+            return MenuBarCapturer.shared.isMenuBarDark
         case .darkFrosted:
             return true
         case .lightFrosted:
